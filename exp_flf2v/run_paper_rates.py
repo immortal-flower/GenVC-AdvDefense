@@ -40,13 +40,13 @@ def fingerprint(path, limit=None):
     return h.hexdigest()
 
 
-def compare(folder, dest, m, sequence, g):
+def compare(folder, dest, m, sequence, g, height=720, width=1280):
     dest.mkdir(parents=True, exist_ok=True)
     source = folder / "codebook_combinatorial.tdc2"
     data = TurboBitstream.load(str(source))
     metrics = json.loads((folder / "metrics.json").read_text())
     if (data["K"], data["M"], data["seed"], data["height"], data["width"],
-        data["num_sde_steps"], data["num_latent_frames"]) != (16384, m, 42, 720, 1280, 17, 9):
+        data["num_sde_steps"], data["num_latent_frames"]) != (16384, m, 42, height, width, 17, 9):
         raise ValueError(f"Unexpected stream configuration in {folder}")
     if not metrics["rate_roundtrip_verified"] or (metrics["sequence"], metrics["gop"]) != (sequence, g):
         raise ValueError(f"Unexpected metrics in {folder}")

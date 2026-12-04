@@ -1,5 +1,6 @@
 # Copyright 2024-2025 The Alibaba Wan Team Authors. All rights reserved.
 import math
+import os
 
 import torch
 import torch.amp as amp
@@ -45,6 +46,22 @@ def rope_apply(x, grid_sizes, freqs):
 
     # split freqs
     freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+
+    if os.getenv("GVCC_M80_TOKEN_CHUNK") and not torch.is_grad_enabled():
+        chunk = int(os.environ["GVCC_M80_TOKEN_CHUNK"])
+        result = torch.empty_like(x, dtype=torch.float32)
+        for i, (f, h, w) in enumerate(grid_sizes.tolist()):
+            length = f * h * w
+            for start in range(0, length, chunk):
+                end = min(start + chunk, length)
+                pos = torch.arange(start, end, device=freqs[0].device)
+                phase = torch.cat((freqs[0][pos // (h*w)], freqs[1][pos // w % h],
+                                   freqs[2][pos % w]), dim=-1)
+                pair = x[i,start:end].double().reshape(end-start,n,c,2)
+                rotated = torch.view_as_complex(pair) * phase[:,None,:]
+                result[i,start:end].copy_(torch.view_as_real(rotated).flatten(2))
+            result[i,length:].copy_(x[i,length:])
+        return result
 
     # loop over samples
     output = []
@@ -308,7 +325,14 @@ class WanAttentionBlock(nn.Module):
         # cross-attention & ffn function
         def cross_attn_ffn(x, context, context_lens, e):
             x = x + self.cross_attn(self.norm3(x), context, context_lens)
-            y = self.ffn(self.norm2(x).float() * (1 + e[4]) + e[3])
+            chunk = os.getenv("GVCC_M80_TOKEN_CHUNK")
+            if chunk and not torch.is_grad_enabled():
+                # Norm and MLP act independently at each token.
+                parts = [self.ffn(self.norm2(part).float() * (1 + e[4]) + e[3])
+                         for part in x.split(int(chunk), dim=1)]
+                y = torch.cat(parts, dim=1)
+            else:
+                y = self.ffn(self.norm2(x).float() * (1 + e[4]) + e[3])
             with amp.autocast('cuda', dtype=torch.float32):
                 x = x + y * e[5]
             return x

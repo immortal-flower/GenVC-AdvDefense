@@ -48,7 +48,7 @@ def main():
     p.add_argument("--data", type=Path, default=Path(r"D:\data\UVG"))
     p.add_argument("--checkpoint", type=Path, default=ROOT/"exp_flf2v/Wan2.1-FLF2V-14B-720P")
     a = p.parse_args()
-    out = ROOT/"exp_flf2v/results_1080p/paper_M80_v2"
+    out = ROOT/"exp_flf2v/results_1080p/paper_M80_v3"
     run = out/"native"
     out.mkdir(parents=True, exist_ok=True)
     files = dict(find_uvg_sequences(str(a.data)))
@@ -59,7 +59,8 @@ def main():
             raise ValueError(f"Expected original 1080p YUV: {path}")
     params = dict(height=1088,width=1920,M=80,K=16384,num_frames_per_gop=33,num_gops=3,
                   ref_quality=4,ref_codec="compressai",steps=20,ddim_tail=3,g_scale=3,seed=42)
-    check_resume(out,dict(parameters=params, vae_policy="park_gpu1_blocks_then_cpu_on_oom",
+    check_resume(out,dict(parameters=params, dit_block_split="half", token_chunk=512,
+                          vae_policy="park_gpu1_blocks_then_cpu_on_oom",
                           eval_size=[1920,1080], resize="PIL LANCZOS",
                           checkpoint=str(a.checkpoint.resolve()),python=sys.executable,
                           commit=subprocess.check_output(["git","rev-parse","HEAD"],text=True,cwd=ROOT).strip(),
@@ -73,9 +74,14 @@ def main():
         log = out/"M80.log"
         print(f"Starting/resuming M80; GPU progress: {log}",flush=True)
         with log.open("a",encoding="utf-8") as f:
-            subprocess.run(cmd,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT,check=True,
+            process = subprocess.run(cmd,cwd=ROOT,stdout=f,stderr=subprocess.STDOUT,
                            env=dict(os.environ,CUDA_VISIBLE_DEVICES="0,1",PYTHONIOENCODING="utf-8",
-                                    GVCC_PAPER_VAE_OFFLOAD="1"))
+                                    GVCC_PAPER_VAE_OFFLOAD="1",GVCC_M80_TOKEN_CHUNK="512"))
+        if process.returncode:
+            from collections import deque
+            with log.open(encoding="utf-8", errors="replace") as handle:
+                print("".join(deque(handle, maxlen=75)), file=sys.stderr)
+            raise SystemExit(process.returncode)
     loss = lpips.LPIPS(net="alex").cpu().eval()
     rows = []
     for s,g,d in jobs:

@@ -721,6 +721,12 @@ def main():
         else:
             clean_map[key] = 0
             
+    if os.getenv("GVCC_M80_TOKEN_CHUNK"):
+        blocks = model.model.blocks
+        clean_map = {name: 0 for name, _ in model.model.named_children() if name != "blocks"}
+        clean_map.update({f"blocks.{i}": int(i >= len(blocks)//2) for i in range(len(blocks))})
+        print(f"[M80] DiT split across GPUs at block {len(blocks)//2}; "
+              f"RoPE/FFN chunk={os.environ['GVCC_M80_TOKEN_CHUNK']}", flush=True)
     model.model = dispatch_model(model.model, device_map=clean_map)
     # 后续采样张量的主设备是 GPU 0；这不表示整个模型只占 GPU 0。
     model.device = torch.device("cuda:0")
@@ -857,7 +863,7 @@ def main():
     # 意外地整体搬动被切分的 14B DiT。这也是本脚本只支持当前推理流程的原因之一。
     model.model.cpu = lambda *args, **kwargs: model.model
     model.model.to = lambda *args, **kwargs: model.model
-    print("[GVCC] All systems green. Asymmetric balancing activated (22:9 ratio).")
+    print("[GVCC] Dual GPU dispatch ready.")
     # ====================================================
 
     # all_seq_results 是列表，用于最后汇总多条 UVG 序列的指标。

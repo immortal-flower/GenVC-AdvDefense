@@ -811,6 +811,48 @@ def main():
                 else: return res.to("cuda:0")
         model.vae.decode = patched_vae_decode
 
+        if os.environ.get("GVCC_PAPER_VAE_OFFLOAD") == "1":
+            # Dispatch hooks still refer to GPU 1. Restore the complete blocks
+            # before any DiT forward; never move a CPU/disk-dispatched block.
+            blocks = [b for b in model.model.blocks if
+                      {p.device for p in b.parameters()} == {torch.device("cuda:1")}]
+            gib = sum(p.numel()*p.element_size() for b in blocks for p in b.parameters()) / 2**30
+            print(f"[M80] Parking {len(blocks)} DiT blocks ({gib:.2f} GiB) during VAE", flush=True)
+            cpu_phases = set()
+
+            def low_memory_vae(phase, gpu_fn, values):
+                parked = []
+                try:
+                    for block in blocks:
+                        block.cpu()
+                        parked.append(block)
+                    torch.cuda.empty_cache()
+                    if phase not in cpu_phases:
+                        try:
+                            return gpu_fn(values)
+                        except torch.cuda.OutOfMemoryError:
+                            cpu_phases.add(phase)
+                            print(f"[M80] GPU VAE {phase} OOM; retry full frames on CPU", flush=True)
+                    # Release failed CUDA activations after leaving the except block.
+                    vae = model.vae.model
+                    vae.clear_cache()
+                    vae.cpu()
+                    gc.collect()
+                    torch.cuda.empty_cache()
+                    outputs = []
+                    for value in values:
+                        result = getattr(vae, phase)(value.cpu().float().unsqueeze(0), model.vae.scale)
+                        if phase == "decode":
+                            result = result.clamp(-1, 1)
+                        outputs.append(result.squeeze(0).to("cuda:0"))
+                    return outputs
+                finally:
+                    for block in parked:
+                        block.to("cuda:1")
+
+            model.vae.encode = lambda values: low_memory_vae("encode", patched_vae_encode, values)
+            model.vae.decode = lambda values: low_memory_vae("decode", patched_vae_decode, values)
+
     # 设备已由 Accelerate 分配；阻止后续包装器调用 .to() / .cpu()
     # 意外地整体搬动被切分的 14B DiT。这也是本脚本只支持当前推理流程的原因之一。
     model.model.cpu = lambda *args, **kwargs: model.model

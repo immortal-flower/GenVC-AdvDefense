@@ -23,6 +23,25 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not create the zero-start VAE LPIPS init
     --initial $zero --output $vaeAssets --direct_rgb --fresh_rgb_rounds 20 44 `
     --temporal_window 5 --perceptual_lpips
 if ($LASTEXITCODE -ne 0) { throw 'VAE-LPIPS candidate generation failed; inspect its generation.json and log.' }
+$codecLog = '.\exp_flf2v\results_720p\vae_lpips_jockey_gop0_v1_assets\native_acceptance.log'
+$codecRuns = @('eps4_r20_candidate', 'eps4_r44_candidate')
+foreach ($case in $codecRuns) {
+    $asset = Join-Path $vaeAssets ($case + '.npz')
+    if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing generated candidate: $asset" }
+    $savedErrorAction = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $Python -X faulthandler -u '.\exp_flf2v\run_flf2v_experiment.py' `
+        --wan_ckpt $WanCkpt --data_dir $Data --output_dir '.\exp_flf2v\results_720p' `
+        --run_name ('vae_lpips_jockey_gop0_v1_' + $case) `
+        --num_frames_per_gop 33 --num_gops 1 --height 720 --width 1280 `
+        --M 64 --K 16384 --steps 20 --ddim_tail 3 --g_scale 3.0 `
+        --ref_codec compressai --ref_quality 4 --seed 42 --sequences Jockey `
+        --attack vae-pgd --attack_file $asset --epsilon 4 --attack_scope all `
+        --defense none --input_attack_diagnostics 2>&1 | Tee-Object -FilePath $codecLog -Append
+    $codecCode = $LASTEXITCODE
+    $ErrorActionPreference = $savedErrorAction
+    if ($codecCode -ne 0) { throw "Native GVCC acceptance failed for $case; inspect $codecLog." }
+}
 $log = '.\exp_flf2v\results_720p\gvcc_native_spsa_jockey_v1_assets\console.log'
 New-Item -ItemType Directory -Path (Split-Path -Parent $log) -Force | Out-Null
 $savedErrorAction = $ErrorActionPreference

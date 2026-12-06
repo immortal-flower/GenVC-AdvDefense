@@ -12,7 +12,7 @@ class NativeSPSATest(unittest.TestCase):
     def test_control_is_lifted_to_native_gop(self):
         control = torch.zeros((1, 3, 5, 24, 40))
         lifted = lift_control(control)
-        self.assertEqual(tuple(lifted.shape), (5, 3, 720, 1280))
+        self.assertEqual(tuple(lifted.shape), (33, 3, 720, 1280))
 
     def test_projection_obeys_pixel_bound(self):
         value = torch.tensor([-8., -1., 0., 1., 8.])

@@ -26,10 +26,8 @@ def project_pixels(control, epsilon):
 
 def lift_control(control, height=720, width=1280):
     # control: [1,3,Tc,Hc,Wc], outputs [T,3,H,W]
-    t, h, w = control.shape[2:]
-    x = control.permute(0, 2, 1, 3, 4).reshape(t, 3, h, w)
-    return F.interpolate(x, size=(height, width), mode='bilinear',
-                         align_corners=False).permute(0, 1, 2, 3)
+    return F.interpolate(control, size=(33, height, width), mode='trilinear',
+                         align_corners=False)[0].permute(1, 0, 2, 3)
 
 
 def make_delta(original, control):

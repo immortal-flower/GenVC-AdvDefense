@@ -18,11 +18,16 @@ New-Item -ItemType Directory -Path $vaeAssets -Force | Out-Null
 $zero = Join-Path $vaeAssets 'zero.npz'
 & $Python -c "import numpy as np; np.savez_compressed(r'$zero', delta=np.zeros((33,720,1280,3), np.float32))"
 if ($LASTEXITCODE -ne 0) { throw 'Could not create the zero-start VAE LPIPS initializer.' }
+$vaeLog = Join-Path $vaeAssets 'generation.log'
+$savedErrorAction = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 & $Python -X faulthandler -u '.\exp_flf2v\generate_vae_warmstart.py' `
     --data $Data --vae (Join-Path $WanCkpt 'Wan2.1_VAE.pth') `
     --initial $zero --output $vaeAssets --direct_rgb --fresh_rgb_rounds 20 44 `
-    --temporal_window 5 --perceptual_lpips
-if ($LASTEXITCODE -ne 0) { throw 'VAE-LPIPS candidate generation failed; inspect its generation.json and log.' }
+    --temporal_window 5 --perceptual_lpips 2>&1 | Tee-Object -FilePath $vaeLog
+$vaeCode = $LASTEXITCODE
+$ErrorActionPreference = $savedErrorAction
+if ($vaeCode -ne 0) { throw "VAE-LPIPS candidate generation failed (exit $vaeCode); inspect $vaeLog." }
 $codecLog = '.\exp_flf2v\results_720p\vae_lpips_jockey_gop0_v1_assets\native_acceptance.log'
 $codecRuns = @('eps4_r20_candidate', 'eps4_r44_candidate')
 foreach ($case in $codecRuns) {

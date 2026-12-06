@@ -98,6 +98,8 @@ def main():
         return float(metrics['LPIPS']), metrics, sha256(asset), sha256(metrics_path)
 
     try:
+        zero_lpips, zero_metrics, zero_hash, zero_mhash = evaluate(
+            'clean_reference', control)
         for iteration in range(a.iterations):
             direction = torch.empty_like(control).bernoulli_(.5, generator=generator).mul_(2).sub_(1)
             plus = project_pixels(control + a.spsa_scale * direction, a.epsilon_pixels)
@@ -126,6 +128,8 @@ def main():
             'final_candidate', control)
         atomic_json(summary_path, dict(status='completed', method='SPSA',
                     objective='native GVCC LPIPS', seed=a.seed,
+                    clean_lpips=zero_lpips, clean_psnr=zero_metrics['PSNR'],
+                    clean_asset_sha256=zero_hash, clean_metrics_sha256=zero_mhash,
                     epsilon_pixels=4, iteration_rows=rows,
                     final_lpips=final_lpips, final_psnr=final_metrics['PSNR'],
                     final_input_mse=final_metrics['InputMSE'],

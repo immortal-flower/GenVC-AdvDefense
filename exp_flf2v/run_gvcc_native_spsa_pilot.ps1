@@ -11,8 +11,18 @@ foreach ($path in @($Python, $Data, (Join-Path $WanCkpt 'Wan2.1_VAE.pth'))) {
 }
 $env:CUDA_VISIBLE_DEVICES = '0,1'
 $tag = 'gvcc_native_spsa_jockey_v1'
-Write-Host "Running native GVCC SPSA pilot: $Iterations updates, $($Iterations*2+1) full codec evaluations."
+Write-Host "Running VAE-LPIPS optimization, then native GVCC SPSA: $Iterations SPSA updates."
 Write-Host 'The exact GVCC forward pass scores each query; SPSA estimates the perturbation update without backpropagating through hard codec choices.'
+$vaeAssets = '.\exp_flf2v\results_720p\vae_lpips_jockey_gop0_v1_assets'
+New-Item -ItemType Directory -Path $vaeAssets -Force | Out-Null
+$zero = Join-Path $vaeAssets 'zero.npz'
+& $Python -c "import numpy as np; np.savez_compressed(r'$zero', delta=np.zeros((33,720,1280,3), np.float32))"
+if ($LASTEXITCODE -ne 0) { throw 'Could not create the zero-start VAE LPIPS initializer.' }
+& $Python -X faulthandler -u '.\exp_flf2v\generate_vae_warmstart.py' `
+    --data $Data --vae (Join-Path $WanCkpt 'Wan2.1_VAE.pth') `
+    --initial $zero --output $vaeAssets --direct_rgb --fresh_rgb_rounds 20 44 `
+    --temporal_window 5 --perceptual_lpips
+if ($LASTEXITCODE -ne 0) { throw 'VAE-LPIPS candidate generation failed; inspect its generation.json and log.' }
 $log = '.\exp_flf2v\results_720p\gvcc_native_spsa_jockey_v1_assets\console.log'
 New-Item -ItemType Directory -Path (Split-Path -Parent $log) -Force | Out-Null
 $savedErrorAction = $ErrorActionPreference

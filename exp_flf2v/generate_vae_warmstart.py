@@ -73,6 +73,8 @@ def main():
     p.add_argument('--refine',action='store_true',help='Rebase at saved pixels, reset momentum, alpha0.25; use straight-through epsilon-clamp gradient')
     p.add_argument('--direct_rgb',action='store_true',help='Refinement maximizing VAE reconstruction MSE against original input RGB, not clean VAE output')
     p.add_argument('--fresh_rgb_rounds', type=int, nargs='+', help='New standardized source-RGB experiment; zero initializer, epsilon4 only (not the historical r44 recipe)')
+    p.add_argument('--perceptual_lpips', action='store_true',
+                   help='Maximize frozen AlexNet LPIPS between VAE reconstruction and source RGB')
     p.add_argument('--temporal_window',type=int,choices=[5,9,17],default=5)
     a = p.parse_args()
     if a.temporal_window != 5 and not a.fresh_rgb_rounds:
@@ -97,8 +99,11 @@ def main():
             p.error('Fresh rounds must increase within [1,64]')
         config.update(saved_rounds=a.fresh_rgb_rounds, epsilon_pixels=[4],
                       temporal_window=a.temporal_window,
-                      objective='MSE(VAE(x+delta), x)',
+                      objective=('LPIPS_Alex(VAE(x+delta), x)' if a.perceptual_lpips
+                                 else 'MSE(VAE(x+delta), x)'),
                       experiment='fresh zero-start source RGB; not historical staged r44')
+    elif a.perceptual_lpips:
+        p.error('--perceptual_lpips currently requires --fresh_rgb_rounds')
     if a.refine and not a.extend_from:
         p.error('Refinement requires a completed source checkpoint')
     if a.extend_from:
@@ -190,6 +195,10 @@ def main():
     device = torch.device('cuda:0')
     vae = WanVAE(vae_pth=str(a.vae),dtype=torch.bfloat16,device=device)
     vae.model.eval().requires_grad_(False)
+    perceptual = None
+    if a.perceptual_lpips:
+        import lpips
+        perceptual = lpips.LPIPS(net='alex').to(device).eval().requires_grad_(False)
 
     def reconstruct(pixels):
         z = vae.encode([pixels*2-1])[0]
@@ -265,7 +274,10 @@ def main():
                         w = weights[t:t+window].to(device)
                         d = bounded_delta(fixed,c,w,epsilon/255,straight_through=a.refine)
                         recon = reconstruct((target+d).clamp(0,1))
-                        loss = vae_attack_loss(recon,target,reference,direct_rgb=a.direct_rgb)
+                        if perceptual is None:
+                            loss = vae_attack_loss(recon,target,reference,direct_rgb=a.direct_rgb)
+                        else:
+                            loss = perceptual(2*recon-1,2*target-1).mean()
                         grad, = torch.autograd.grad(loss,c)
                         if not torch.isfinite(grad).all():
                             raise RuntimeError('Non-finite VAE input gradient')

@@ -152,6 +152,21 @@ foreach ($path in @($i2vRaw, $i2vCompare, $t2vRaw, $t2vCompare)) {
 $env:CUDA_VISIBLE_DEVICES = '0,1'
 $env:PYTHONIOENCODING = 'utf-8'
 
+function Invoke-PythonLogged([string[]]$Arguments, [string]$LogPath) {
+    $previousErrorActionPreference = $ErrorActionPreference
+    try {
+        # Windows PowerShell may turn native stderr lines into terminating errors
+        # when ErrorActionPreference is Stop. Keep the output in the log and use
+        # the process exit code below to decide whether the run actually failed.
+        $ErrorActionPreference = 'Continue'
+        & $Python @Arguments 2>&1 | Tee-Object -FilePath $LogPath | Out-Host
+        $processExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $previousErrorActionPreference
+    }
+    return $processExitCode
+}
+
 $i2vLog = Join-Path $Root "exp_i2v\rate_$RunTag.log"
 $i2vArgs = @(
     '-u', (Join-Path $Root 'exp_i2v\run_uvg_chained_gop.py'),
@@ -165,14 +180,15 @@ $i2vArgs = @(
     '--g_scale', '3.0', '--seed', '42', '--dual_gpu'
 )
 Write-Host "Running I2V UVG. Log: $i2vLog"
-& $Python @i2vArgs 2>&1 | Tee-Object -FilePath $i2vLog
-if ($LASTEXITCODE -ne 0) { throw "I2V experiment failed with exit code $LASTEXITCODE. Raw files are preserved at $i2vRaw" }
+$i2vExitCode = Invoke-PythonLogged -Arguments $i2vArgs -LogPath $i2vLog
+if ($i2vExitCode -ne 0) { throw "I2V experiment failed with exit code $i2vExitCode. See $i2vLog; raw files are preserved at $i2vRaw" }
 
 $compareScript = Join-Path $Root 'exp_flf2v\compare_i2v_t2v_rates.py'
 $i2vCompareArgs = @('-u', $compareScript, '--mode', 'i2v', '--input', $i2vRaw,
                     '--output', $i2vCompare, '--width', '1280', '--height', '720')
-& $Python @i2vCompareArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "exp_i2v\rate_compare_$RunTag.log")
-if ($LASTEXITCODE -ne 0) { throw "I2V rate comparison failed. Raw files are preserved at $i2vRaw" }
+$i2vCompareLog = Join-Path $Root "exp_i2v\rate_compare_$RunTag.log"
+$i2vCompareExitCode = Invoke-PythonLogged -Arguments $i2vCompareArgs -LogPath $i2vCompareLog
+if ($i2vCompareExitCode -ne 0) { throw "I2V rate comparison failed. See $i2vCompareLog; raw files are preserved at $i2vRaw" }
 
 $t2vLog = Join-Path $Root "exp_t2v\rate_$RunTag.log"
 $t2vArgs = @(
@@ -186,13 +202,14 @@ $t2vArgs = @(
     '--g_scale', '3.0', '--guidance_scale', '1.0', '--flow_shift', '3.0', '--seed', '42'
 )
 Write-Host "Running T2V UVG. Log: $t2vLog"
-& $Python @t2vArgs 2>&1 | Tee-Object -FilePath $t2vLog
-if ($LASTEXITCODE -ne 0) { throw "T2V experiment failed with exit code $LASTEXITCODE. Raw files are preserved at $t2vRaw" }
+$t2vExitCode = Invoke-PythonLogged -Arguments $t2vArgs -LogPath $t2vLog
+if ($t2vExitCode -ne 0) { throw "T2V experiment failed with exit code $t2vExitCode. See $t2vLog; raw files are preserved at $t2vRaw" }
 
 $t2vCompareArgs = @('-u', $compareScript, '--mode', 't2v', '--input', $t2vRaw,
                     '--output', $t2vCompare, '--width', '832', '--height', '480')
-& $Python @t2vCompareArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "exp_t2v\rate_compare_$RunTag.log")
-if ($LASTEXITCODE -ne 0) { throw "T2V rate comparison failed. Raw files are preserved at $t2vRaw" }
+$t2vCompareLog = Join-Path $Root "exp_t2v\rate_compare_$RunTag.log"
+$t2vCompareExitCode = Invoke-PythonLogged -Arguments $t2vCompareArgs -LogPath $t2vCompareLog
+if ($t2vCompareExitCode -ne 0) { throw "T2V rate comparison failed. See $t2vCompareLog; raw files are preserved at $t2vRaw" }
 
 Write-Host "I2V summary: $(Join-Path $i2vCompare 'summary.json')"
 Write-Host "T2V summary: $(Join-Path $t2vCompare 'summary.json')"

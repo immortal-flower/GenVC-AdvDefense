@@ -85,13 +85,13 @@ if ($freeGiB -lt $requiredGiB) {
 }
 
 if (-not (Test-I2VCheckpoint $I2VCheckpoint) -or -not (Test-T2VCheckpoint $T2VCheckpoint)) {
-    $null = & $Python -c 'import huggingface_hub' 2>&1
+    $null = & $Python -c 'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec("huggingface_hub") else 1)'
     $hfHubImportExit = $LASTEXITCODE
     if ($hfHubImportExit -ne 0) {
         & $Python -m pip install 'huggingface_hub[cli]'
         if ($LASTEXITCODE -ne 0) { throw 'Could not install huggingface_hub.' }
     }
-    $null = & $Python -c 'import modelscope' 2>&1
+    $null = & $Python -c 'import importlib.util,sys; sys.exit(0 if importlib.util.find_spec("modelscope") else 1)'
     $modelScopeImportExit = $LASTEXITCODE
     if ($modelScopeImportExit -ne 0) {
         Write-Host 'Installing ModelScope downloader in the selected Python environment.'

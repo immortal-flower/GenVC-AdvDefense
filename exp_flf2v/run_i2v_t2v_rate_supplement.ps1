@@ -85,15 +85,17 @@ if ($freeGiB -lt $requiredGiB) {
 }
 
 if (-not (Test-I2VCheckpoint $I2VCheckpoint) -or -not (Test-T2VCheckpoint $T2VCheckpoint)) {
-    & $Python -c 'import huggingface_hub' 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $null = & $Python -c 'import huggingface_hub' 2>&1
+    $hfHubImportExit = $LASTEXITCODE
+    if ($hfHubImportExit -ne 0) {
         & $Python -m pip install 'huggingface_hub[cli]'
         if ($LASTEXITCODE -ne 0) { throw 'Could not install huggingface_hub.' }
     }
-    & $Python -c 'import modelscope' 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $null = & $Python -c 'import modelscope' 2>&1
+    $modelScopeImportExit = $LASTEXITCODE
+    if ($modelScopeImportExit -ne 0) {
         Write-Host 'Installing ModelScope downloader in the selected Python environment.'
-        & $Python -m pip install modelscope
+        & $Python -m pip install modelscope -i 'https://pypi.tuna.tsinghua.edu.cn/simple'
         if ($LASTEXITCODE -ne 0) { Write-Warning 'ModelScope package installation failed; Hugging Face will still be tried.' }
     }
 }
@@ -105,7 +107,7 @@ function Get-CheckpointSnapshot([string]$Repo, [string]$Target) {
     $modelScopeExe = Join-Path $pythonRoot 'Scripts\modelscope.exe'
     if (Test-Path -LiteralPath $modelScopeExe -PathType Leaf) {
         Write-Host "Trying ModelScope mirror for $Repo (partial files are kept for resume)."
-        & $modelScopeExe download $Repo --local_dir $Target
+        & $modelScopeExe download --model $Repo --local_dir $Target
         $modelScopeExit = $LASTEXITCODE
         if ($modelScopeExit -eq 0) {
             $complete = if ($Repo -like '*I2V*') { Test-I2VCheckpoint $Target } else { Test-T2VCheckpoint $Target }

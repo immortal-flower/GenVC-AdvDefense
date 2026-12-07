@@ -10,6 +10,7 @@ foreach ($path in @($Python, $Data, (Join-Path $WanCkpt 'Wan2.1_VAE.pth'))) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing required file: $path" }
 }
 $env:CUDA_VISIBLE_DEVICES = '0,1'
+$logRunner = Join-Path $PSScriptRoot 'run_with_combined_output.py'
 $tag = 'gvcc_native_spsa_jockey_v1'
 Write-Host "Running VAE-LPIPS optimization, then native GVCC SPSA: $Iterations SPSA updates."
 Write-Host 'The exact GVCC forward pass scores each query; SPSA estimates the perturbation update without backpropagating through hard codec choices.'
@@ -22,7 +23,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not create the zero-start VAE LPIPS init
 $vaeLog = Join-Path $vaeAssets 'generation.log'
 $savedErrorAction = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-& $Python -X faulthandler -u '.\exp_flf2v\generate_vae_warmstart.py' `
+& $Python -u $logRunner '.\exp_flf2v\generate_vae_warmstart.py' `
     --data $Data --vae (Join-Path $WanCkpt 'Wan2.1_VAE.pth') `
     --initial $zero --output $vaeAssets --direct_rgb --fresh_rgb_rounds 20 44 `
     --temporal_window 5 --perceptual_lpips 2>&1 | Tee-Object -FilePath $vaeLog
@@ -36,7 +37,7 @@ foreach ($case in $codecRuns) {
     if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) { throw "Missing generated candidate: $asset" }
     $savedErrorAction = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
-    & $Python -X faulthandler -u '.\exp_flf2v\run_flf2v_experiment.py' `
+    & $Python -u $logRunner '.\exp_flf2v\run_flf2v_experiment.py' `
         --wan_ckpt $WanCkpt --data_dir $Data --output_dir '.\exp_flf2v\results_720p' `
         --run_name ($vaeTag + '_' + $case) `
         --num_frames_per_gop 33 --num_gops 1 --height 720 --width 1280 `
@@ -52,7 +53,7 @@ $log = '.\exp_flf2v\results_720p\gvcc_native_spsa_jockey_v1_assets\console.log'
 New-Item -ItemType Directory -Path (Split-Path -Parent $log) -Force | Out-Null
 $savedErrorAction = $ErrorActionPreference
 $ErrorActionPreference = 'Continue'
-& $Python -X faulthandler -u '.\exp_flf2v\optimize_gvcc_blackbox_spsa.py' `
+& $Python -u $logRunner '.\exp_flf2v\optimize_gvcc_blackbox_spsa.py' `
     --python $Python --data $Data --wan_ckpt $WanCkpt `
     --results_root '.\exp_flf2v\results_720p' --tag $tag `
     --iterations $Iterations --epsilon_pixels 4 --alpha_pixels 0.5 `

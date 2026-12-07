@@ -433,8 +433,6 @@ class WanFLF2VWrapper:
         Returns:
             v_theta: (1, C, F, H, W) velocity prediction
         """
-        from torch.cuda import amp
-
         # Prepare input: native model takes List[Tensor(C, F, H, W)]
         if x_t.dim() == 5:
             x_in = [x_t.squeeze(0).to(self.dtype)]
@@ -460,7 +458,7 @@ class WanFLF2VWrapper:
             extra_kwargs["clip_fea"] = i2v_cond["clip_fea"].to(self.device, self.dtype)
             extra_kwargs["y"] = [i2v_cond["y"].to(self.device, self.dtype)]
 
-        with amp.autocast(dtype=self.dtype):
+        with torch.amp.autocast('cuda', dtype=self.dtype):
             out = self.model(
                 x_in,
                 t=timestep,

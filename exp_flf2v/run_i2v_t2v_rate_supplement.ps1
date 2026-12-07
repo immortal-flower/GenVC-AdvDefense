@@ -90,24 +90,52 @@ if (-not (Test-I2VCheckpoint $I2VCheckpoint) -or -not (Test-T2VCheckpoint $T2VCh
         & $Python -m pip install 'huggingface_hub[cli]'
         if ($LASTEXITCODE -ne 0) { throw 'Could not install huggingface_hub.' }
     }
+    & $Python -c 'import modelscope' 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host 'Installing ModelScope downloader in the selected Python environment.'
+        & $Python -m pip install modelscope
+        if ($LASTEXITCODE -ne 0) { Write-Warning 'ModelScope package installation failed; Hugging Face will still be tried.' }
+    }
 }
 
-function Get-HfSnapshot([string]$Repo, [string]$Target) {
+function Get-CheckpointSnapshot([string]$Repo, [string]$Target) {
     New-Item -ItemType Directory -Path $Target -Force | Out-Null
+    $modelScopeExit = 9009
+    $pythonRoot = Split-Path -Parent $Python
+    $modelScopeExe = Join-Path $pythonRoot 'Scripts\modelscope.exe'
+    if (Test-Path -LiteralPath $modelScopeExe -PathType Leaf) {
+        Write-Host "Trying ModelScope mirror for $Repo (partial files are kept for resume)."
+        & $modelScopeExe download $Repo --local_dir $Target
+        $modelScopeExit = $LASTEXITCODE
+        if ($modelScopeExit -eq 0) {
+            $complete = if ($Repo -like '*I2V*') { Test-I2VCheckpoint $Target } else { Test-T2VCheckpoint $Target }
+            if ($complete) { return }
+            Write-Warning 'ModelScope command completed but required checkpoint files are still missing; trying Hugging Face.'
+        } else {
+            Write-Warning "ModelScope download exited with code $modelScopeExit; trying Hugging Face."
+        }
+    } else {
+        Write-Warning 'ModelScope CLI is unavailable; trying Hugging Face directly.'
+    }
+
     $env:GVCC_HF_REPO = $Repo
     $env:GVCC_HF_TARGET = $Target
     & $Python -c "import os; from huggingface_hub import snapshot_download; snapshot_download(repo_id=os.environ['GVCC_HF_REPO'], local_dir=os.environ['GVCC_HF_TARGET'], max_workers=1)"
-    if ($LASTEXITCODE -ne 0) { throw "Checkpoint download failed for $Repo. Re-run this script to resume the download." }
+    $hfExit = $LASTEXITCODE
+    $hfComplete = if ($Repo -like '*I2V*') { Test-I2VCheckpoint $Target } else { Test-T2VCheckpoint $Target }
+    if ($hfExit -ne 0 -or -not $hfComplete) {
+        throw "Checkpoint download failed for $Repo from both sources (ModelScope exit $modelScopeExit, Hugging Face exit $hfExit). Check network access to modelscope.cn; then rerun this script to resume partial files."
+    }
 }
 
 if (-not (Test-I2VCheckpoint $I2VCheckpoint)) {
     Write-Host "Downloading I2V checkpoint to $I2VCheckpoint"
-    Get-HfSnapshot 'Wan-AI/Wan2.1-I2V-14B-720P' $I2VCheckpoint
+    Get-CheckpointSnapshot 'Wan-AI/Wan2.1-I2V-14B-720P' $I2VCheckpoint
     if (-not (Test-I2VCheckpoint $I2VCheckpoint)) { throw 'I2V download finished but required model files are missing.' }
 }
 if (-not (Test-T2VCheckpoint $T2VCheckpoint)) {
     Write-Host "Downloading T2V checkpoint to $T2VCheckpoint"
-    Get-HfSnapshot 'Wan-AI/Wan2.1-T2V-1.3B-Diffusers' $T2VCheckpoint
+    Get-CheckpointSnapshot 'Wan-AI/Wan2.1-T2V-1.3B-Diffusers' $T2VCheckpoint
     if (-not (Test-T2VCheckpoint $T2VCheckpoint)) { throw 'T2V download finished but required model files are missing.' }
 }
 

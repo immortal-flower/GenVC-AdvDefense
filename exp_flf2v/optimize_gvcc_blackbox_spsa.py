@@ -59,13 +59,18 @@ def main():
         p.error('Step sizes must be positive.')
     if not a.data.is_file() or not (a.wan_ckpt / 'Wan2.1_VAE.pth').is_file():
         p.error('Data or Wan VAE checkpoint is missing.')
-    n_queries = 2 * a.iterations + 1
+    n_queries = 2 * a.iterations + 2
     print(f'Plan: Jockey GOP0, 720p exact GVCC forward, LPIPS objective, '
           f'SPSA {a.iterations} updates ({n_queries} native codec evaluations).')
     print('Only input perturbation is updated; GVCC weights/codec remain frozen. '
           'Low-dimensional control grid: 5 temporal x 3 channel x 24 x 40 spatial.')
     if a.plan_only:
         return
+
+    # Zero start, convex interpolation and round-to-even: the first pair
+    # necessarily vanishes on the integer pixel grid for this configuration.
+    if a.spsa_scale <= .5:
+        p.error('Identical first query pair after 8-bit rounding; no native codec job started.')
 
     frames = load_yuv420_frames(str(a.data), 33)
     if len(frames) != 33 or any(f.size != (1280, 720) for f in frames):

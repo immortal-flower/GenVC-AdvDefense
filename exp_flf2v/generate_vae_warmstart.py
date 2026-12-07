@@ -277,7 +277,12 @@ def main():
                         if perceptual is None:
                             loss = vae_attack_loss(recon,target,reference,direct_rgb=a.direct_rgb)
                         else:
-                            loss = perceptual(2*recon-1,2*target-1).mean()
+                            # Wan uses C,T,H,W; LPIPS expects a batch of RGB frames.
+                            if recon.shape != target.shape or recon.ndim != 4 or recon.shape[0] != 3:
+                                raise ValueError(f'Expected matching RGB C,T,H,W: {recon.shape}, {target.shape}')
+                            rf = recon.transpose(0, 1).float().contiguous()
+                            tf = target.transpose(0, 1).float().contiguous()
+                            loss = perceptual(2*rf-1, 2*tf-1).mean()
                         grad, = torch.autograd.grad(loss,c)
                         if not torch.isfinite(grad).all():
                             raise RuntimeError('Non-finite VAE input gradient')

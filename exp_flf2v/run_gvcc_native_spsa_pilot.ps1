@@ -13,7 +13,8 @@ $env:CUDA_VISIBLE_DEVICES = '0,1'
 $tag = 'gvcc_native_spsa_jockey_v1'
 Write-Host "Running VAE-LPIPS optimization, then native GVCC SPSA: $Iterations SPSA updates."
 Write-Host 'The exact GVCC forward pass scores each query; SPSA estimates the perturbation update without backpropagating through hard codec choices.'
-$vaeAssets = '.\exp_flf2v\results_720p\vae_lpips_jockey_gop0_v1_assets'
+$vaeTag = 'vae_lpips_jockey_gop0_v2'
+$vaeAssets = ".\exp_flf2v\results_720p\${vaeTag}_assets"
 New-Item -ItemType Directory -Path $vaeAssets -Force | Out-Null
 $zero = Join-Path $vaeAssets 'zero.npz'
 & $Python -c "import numpy as np; np.savez_compressed(r'$zero', delta=np.zeros((33,720,1280,3), np.float32))"
@@ -28,7 +29,7 @@ $ErrorActionPreference = 'Continue'
 $vaeCode = $LASTEXITCODE
 $ErrorActionPreference = $savedErrorAction
 if ($vaeCode -ne 0) { throw "VAE-LPIPS candidate generation failed (exit $vaeCode); inspect $vaeLog." }
-$codecLog = '.\exp_flf2v\results_720p\vae_lpips_jockey_gop0_v1_assets\native_acceptance.log'
+$codecLog = Join-Path $vaeAssets 'native_acceptance.log'
 $codecRuns = @('eps4_r20_candidate', 'eps4_r44_candidate')
 foreach ($case in $codecRuns) {
     $asset = Join-Path $vaeAssets ($case + '.npz')
@@ -37,7 +38,7 @@ foreach ($case in $codecRuns) {
     $ErrorActionPreference = 'Continue'
     & $Python -X faulthandler -u '.\exp_flf2v\run_flf2v_experiment.py' `
         --wan_ckpt $WanCkpt --data_dir $Data --output_dir '.\exp_flf2v\results_720p' `
-        --run_name ('vae_lpips_jockey_gop0_v1_' + $case) `
+        --run_name ($vaeTag + '_' + $case) `
         --num_frames_per_gop 33 --num_gops 1 --height 720 --width 1280 `
         --M 64 --K 16384 --steps 20 --ddim_tail 3 --g_scale 3.0 `
         --ref_codec compressai --ref_quality 4 --seed 42 --sequences Jockey `

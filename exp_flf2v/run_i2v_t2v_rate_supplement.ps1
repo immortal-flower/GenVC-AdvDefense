@@ -1,13 +1,13 @@
 param(
     [string]$Python = 'C:\Users\Admin\.conda\envs\GVCC-5090\python.exe',
     [string]$Data = 'D:\data\UVG',
-    [string]$RunTag = (Get-Date -Format 'yyyyMMdd_HHmmss')
+    [string]$RunTag = (Get-Date -Format 'yyyyMMdd_HHmmss'),
+    [string]$I2VCheckpoint = '',
+    [string]$T2VCheckpoint = ''
 )
 
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
-$I2VCheckpoint = Join-Path $Root 'exp_i2v\Wan2.1-I2V-14B-720P'
-$T2VCheckpoint = Join-Path $Root 'exp_t2v\Wan2.1-T2V-1.3B-Diffusers'
 
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw "Python environment not found: $Python"
@@ -51,6 +51,21 @@ function Test-T2VCheckpoint([string]$Path) {
         }
     }
     return $true
+}
+
+if (-not $I2VCheckpoint) {
+    $I2VCheckpoint = Join-Path $Root 'exp_i2v\Wan2.1-I2V-14B-720P'
+    $existing = Join-Path $Root 'checkpoints\Wan2.1-I2V-14B-720P'
+    if ((Test-Path -LiteralPath $existing -PathType Container) -and (Test-I2VCheckpoint $existing)) {
+        $I2VCheckpoint = $existing
+    }
+}
+if (-not $T2VCheckpoint) {
+    $T2VCheckpoint = Join-Path $Root 'exp_t2v\Wan2.1-T2V-1.3B-Diffusers'
+    $existing = Join-Path $Root 'checkpoints\Wan2.1-T2V-1.3B-Diffusers'
+    if ((Test-Path -LiteralPath $existing -PathType Container) -and (Test-T2VCheckpoint $existing)) {
+        $T2VCheckpoint = $existing
+    }
 }
 
 if (-not (Get-Command nvidia-smi -ErrorAction SilentlyContinue)) {

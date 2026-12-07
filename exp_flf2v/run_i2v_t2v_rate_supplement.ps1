@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $Root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $I2VCheckpoint = Join-Path $Root 'exp_i2v\Wan2.1-I2V-14B-720P'
-$T2VCheckpoint = Join-Path $Root 'exp_t2v\Wan2.1-T2V-14B-Diffusers'
+$T2VCheckpoint = Join-Path $Root 'exp_t2v\Wan2.1-T2V-1.3B-Diffusers'
 
 if (-not (Test-Path -LiteralPath $Python -PathType Leaf)) {
     throw "Python environment not found: $Python"
@@ -61,7 +61,7 @@ if ($LASTEXITCODE -ne 0) { throw 'Could not query NVIDIA GPUs.' }
 
 $missingGiB = 0.0
 if (-not (Test-I2VCheckpoint $I2VCheckpoint)) { $missingGiB += 82.3 }
-if (-not (Test-T2VCheckpoint $T2VCheckpoint)) { $missingGiB += 80.4 }
+if (-not (Test-T2VCheckpoint $T2VCheckpoint)) { $missingGiB += 28.9 }
 $drive = [System.IO.Path]::GetPathRoot($Root).Substring(0, 1)
 $freeGiB = (Get-PSDrive -Name $drive).Free / 1GB
 $requiredGiB = $missingGiB + 12
@@ -92,7 +92,7 @@ if (-not (Test-I2VCheckpoint $I2VCheckpoint)) {
 }
 if (-not (Test-T2VCheckpoint $T2VCheckpoint)) {
     Write-Host "Downloading T2V checkpoint to $T2VCheckpoint"
-    Get-HfSnapshot 'Wan-AI/Wan2.1-T2V-14B-Diffusers' $T2VCheckpoint
+    Get-HfSnapshot 'Wan-AI/Wan2.1-T2V-1.3B-Diffusers' $T2VCheckpoint
     if (-not (Test-T2VCheckpoint $T2VCheckpoint)) { throw 'T2V download finished but required model files are missing.' }
 }
 
@@ -117,7 +117,7 @@ $i2vArgs = @(
     '--height', '720', '--width', '1280',
     '--M', '64', '--M_tail', '128', '--tail_latent_frames', '2',
     '--K', '16384', '--steps', '20', '--ddim_tail', '3',
-    '--g_scale', '3.0', '--seed', '42'
+    '--g_scale', '3.0', '--seed', '42', '--dual_gpu'
 )
 Write-Host "Running I2V UVG. Log: $i2vLog"
 & $Python @i2vArgs 2>&1 | Tee-Object -FilePath $i2vLog
@@ -136,7 +136,7 @@ $t2vArgs = @(
     '--data_dir', $Data,
     '--output_dir', $t2vRaw,
     '--num_frames', '33', '--num_gops', '3',
-    '--height', '720', '--width', '1280',
+    '--height', '480', '--width', '832',
     '--M', '64', '--K', '16384', '--steps', '20', '--ddim_tail', '3',
     '--g_scale', '3.0', '--guidance_scale', '1.0', '--flow_shift', '3.0', '--seed', '42'
 )
@@ -145,7 +145,7 @@ Write-Host "Running T2V UVG. Log: $t2vLog"
 if ($LASTEXITCODE -ne 0) { throw "T2V experiment failed with exit code $LASTEXITCODE. Raw files are preserved at $t2vRaw" }
 
 $t2vCompareArgs = @('-u', $compareScript, '--mode', 't2v', '--input', $t2vRaw,
-                    '--output', $t2vCompare, '--width', '1280', '--height', '720')
+                    '--output', $t2vCompare, '--width', '832', '--height', '480')
 & $Python @t2vCompareArgs 2>&1 | Tee-Object -FilePath (Join-Path $Root "exp_t2v\rate_compare_$RunTag.log")
 if ($LASTEXITCODE -ne 0) { throw "T2V rate comparison failed. Raw files are preserved at $t2vRaw" }
 

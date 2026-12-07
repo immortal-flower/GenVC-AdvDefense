@@ -68,6 +68,93 @@ def resize_frames(frames, target_w, target_h):
     return [f.resize((target_w, target_h), Image.LANCZOS) for f in frames]
 
 
+def prepare_dual_gpu_inference(model):
+    """Split the I2V DiT across two GPUs and offload auxiliary encoders."""
+    from accelerate import dispatch_model, infer_auto_device_map
+
+    if torch.cuda.device_count() < 2:
+        raise RuntimeError("--dual_gpu requires two visible CUDA devices")
+
+    device_map = infer_auto_device_map(model.model, max_memory={0: "22GiB", 1: "9GiB"})
+    split_map = {}
+    for name, device in device_map.items():
+        match = re.search(r"(^.*?blocks\.\d+)", name)
+        if match:
+            split_map.setdefault(match.group(1), device)
+        else:
+            split_map[name] = 0
+    model.model = dispatch_model(model.model, device_map=split_map)
+    model.device = torch.device("cuda:0")
+
+    original_encode_prompt = model.encode_prompt
+    text_model = model.text_encoder.model
+
+    def encode_prompt_on_gpu1(prompt, *args, **kwargs):
+        previous_device = model.device
+        try:
+            torch.cuda.empty_cache()
+            text_model.to("cuda:1")
+            model.device = torch.device("cuda:1")
+            return original_encode_prompt(prompt, *args, **kwargs)
+        finally:
+            text_model.cpu()
+            model.device = previous_device
+            torch.cuda.empty_cache()
+
+    model.encode_prompt = encode_prompt_on_gpu1
+
+    if model.clip is not None:
+        original_clip_visual = model.clip.visual
+        clip_model = model.clip.model
+
+        def clip_visual_on_gpu1(videos, *args, **kwargs):
+            try:
+                torch.cuda.empty_cache()
+                clip_model.to("cuda:1")
+                videos = [video.to("cuda:1") for video in videos]
+                output = original_clip_visual(videos, *args, **kwargs)
+                return output.to("cuda:0")
+            except torch.cuda.OutOfMemoryError:
+                clip_model.cpu()
+                torch.cuda.empty_cache()
+                videos = [video.cpu() for video in videos]
+                return original_clip_visual(videos, *args, **kwargs).to("cuda:0")
+            finally:
+                clip_model.cpu()
+                torch.cuda.empty_cache()
+
+        model.clip.visual = clip_visual_on_gpu1
+
+    for phase in ("encode", "decode"):
+        original_vae_phase = getattr(model.vae, phase)
+        vae_model = model.vae.model
+
+        def vae_phase_on_gpu1(values, *args, _original=original_vae_phase, **kwargs):
+            try:
+                torch.cuda.empty_cache()
+                vae_model.to("cuda:1")
+                gpu_values = [value.to("cuda:1") for value in values]
+                outputs = _original(gpu_values, *args, **kwargs)
+                return [value.to("cuda:0") for value in outputs]
+            except torch.cuda.OutOfMemoryError:
+                vae_model.cpu()
+                vae_model.clear_cache()
+                torch.cuda.empty_cache()
+                cpu_outputs = []
+                for value in values:
+                    cpu_outputs.extend(_original([value.cpu()], *args, **kwargs))
+                return [value.to("cuda:0") for value in cpu_outputs]
+            finally:
+                vae_model.cpu()
+                torch.cuda.empty_cache()
+
+        setattr(model.vae, phase, vae_phase_on_gpu1)
+
+    model.model.cpu = lambda *args, **kwargs: model.model
+    model.model.to = lambda *args, **kwargs: model.model
+    print("[I2V] Dual-GPU DiT dispatch ready. T5, CLIP and VAE use temporary offload.", flush=True)
+
+
 
 # ==================================================================
 # Tail Latent Residual Compression
@@ -220,6 +307,8 @@ def main():
                         help="Disable tail latent frame residual correction")
     parser.add_argument("--tail_residual_bits", type=int, default=8,
                         help="Quantization bits for tail residual (4/8/16)")
+    parser.add_argument("--dual_gpu", action="store_true",
+                        help="Split the 14B DiT across two visible CUDA devices")
     args = parser.parse_args()
 
     # Auto flow_shift based on resolution
@@ -255,7 +344,9 @@ def main():
     # Load model
     # ================================================================
     model = WanWrapper(args.wan_ckpt, config_name="i2v-14B", flow_shift=args.flow_shift)
-    model.load("cuda", torch.bfloat16)
+    model.load("cpu" if args.dual_gpu else "cuda", torch.bfloat16)
+    if args.dual_gpu:
+        prepare_dual_gpu_inference(model)
 
     all_seq_results = []
 

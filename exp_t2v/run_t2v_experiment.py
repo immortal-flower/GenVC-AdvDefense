@@ -224,6 +224,7 @@ def main():
     parser.add_argument("--overlap", type=int, default=0,
                         help="Number of overlapping frames between adjacent GOPs for blending")
     args = parser.parse_args()
+    model_name = "Wan2.1-T2V-1.3B" if "1.3B" in Path(args.wan_ckpt).name else "Wan2.1-T2V-14B"
 
     HEIGHT, WIDTH = args.height, args.width
     FPG = args.num_frames
@@ -233,7 +234,7 @@ def main():
 
     print("=" * 70)
     print(f"T2V Unconditional Compression — {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    print(f"  Model: Wan2.1 T2V 1.3B (diffusers)")
+    print(f"  Model: {model_name} (diffusers)")
     print(f"  Prompt: (empty) — pure model prior + codebook")
     print(f"  Resolution: {WIDTH}x{HEIGHT}")
     print(f"  GOPs: {args.num_gops} x {FPG} frames, overlap={overlap}")
@@ -491,7 +492,7 @@ def main():
         "experiment": "T2V Unconditional Compression",
         "timestamp": datetime.now().isoformat(),
         "config": {
-            "model": "Wan2.1-T2V-14B",
+            "model": model_name,
             "prompt": "(empty)",
             "resolution": f"{WIDTH}x{HEIGHT}",
             "num_gops": args.num_gops,

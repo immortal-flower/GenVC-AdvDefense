@@ -426,6 +426,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ref_codec", default="compressai", choices=["compressai", "webp", "gt"])
     parser.add_argument("--ref_quality", type=int, default=4)
+    parser.add_argument("--grayscale_anchor_control", action="store_true",
+                        help="Diagnostic control: remove chroma from the conditioning anchors only; keep target video RGB")
     parser.add_argument("--flow_shift", type=float, default=None)
     # nargs="*"：可跟零个或多个序列名，如 --sequences Jockey Beauty。
     parser.add_argument("--sequences", nargs="*", default=None)
@@ -967,6 +969,8 @@ def main():
 
         for idx in boundary_indices:
             gt_frame = condition_frames[idx]
+            if args.grayscale_anchor_control:
+                gt_frame = gt_frame.convert("L").convert("RGB")
             # gt 是不压缩边界帧的消融模式，边界码率记为 0，不代表现实中免费传输。
             if args.ref_codec == "gt":
                 boundary_compressed[idx] = (gt_frame, 0)

@@ -21,6 +21,7 @@ internal RNG block alignment — generating per-atom avoids this.
 import torch
 import math
 import struct
+from functools import lru_cache
 from typing import Tuple, List, Dict
 from pathlib import Path
 
@@ -42,24 +43,36 @@ def rank_combination(indices: List[int], K: int) -> int:
     return sum(math.comb(value, order) for order, value in enumerate(indices, 1))
 
 
+@lru_cache(maxsize=65536)
+def _cached_binomial(value: int, order: int) -> int:
+    return math.comb(value, order)
+
+
 def unrank_combination(rank: int, K: int, M: int) -> List[int]:
     """Inverse of :func:`rank_combination` for an M-subset of ``range(K)``."""
-    total = math.comb(K, M)
+    # Cache only the operating range used by GVCC. Larger inputs can have
+    # substantially bigger integers, so avoid retaining them across streams.
+    binomial = _cached_binomial if K <= 16384 and M <= 128 else math.comb
+    total = binomial(K, M)
     if rank < 0 or rank >= total:
         raise ValueError(f"Combination rank {rank} outside [0, {total})")
     result = [0] * M
     upper = K
     remainder = rank
     for order in range(M, 0, -1):
-        lo, hi = order - 1, upper - 1
+        # C(order - 1, order) = 0, so there is always a feasible candidate.
+        lo, hi = order, upper - 1
+        selected_value = 0
         while lo <= hi:
             mid = (lo + hi) // 2
-            if math.comb(mid, order) <= remainder:
+            value = binomial(mid, order)
+            if value <= remainder:
+                selected_value = value
                 lo = mid + 1
             else:
                 hi = mid - 1
         result[order - 1] = hi
-        remainder -= math.comb(hi, order)
+        remainder -= selected_value
         upper = hi
     return result
 

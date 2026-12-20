@@ -8,7 +8,7 @@ joint VAE-target plus Wan-condition perturbation. This remains a reduced-
 resolution RF-state surrogate, not differentiation through codebook search.
 """
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from time import perf_counter
 import gc
 import json
@@ -255,6 +255,8 @@ def run_candidate(a, runtime):
         report['device_map'] = runtime['device_map']
         report['effective_gpu0_memory'] = runtime['gpu0_budget']
         report['cpu_saved_tensors'] = bool(a.resolution_batch and a.height >= 192)
+        report['encoder_cpu_saved_tensors'] = report['cpu_saved_tensors']
+        print(f"VAE/CLIP saved tensors on CPU: {report['encoder_cpu_saved_tensors']}", flush=True)
         print(f"GPU0 weight budget={runtime['gpu0_budget']}, CPU saved tensors={report['cpu_saved_tensors']}", flush=True)
         save()
         model.device = torch.device('cuda:1')
@@ -343,10 +345,16 @@ def run_candidate(a, runtime):
             del cond
             # Rebuild each smaller encoder graph separately and apply its VJP.
             leaf=pixels.detach().requires_grad_(True)
-            vae_cond=tensor_conditions(model,leaf,a.frames,'vae')['y']
+            # The encoder graphs are built outside DiT checkpointing. Keep their
+            # saved activations in host RAM until each backward op needs them.
+            saved_context = (torch.autograd.graph.save_on_cpu
+                             if report['encoder_cpu_saved_tensors'] else nullcontext)
+            with saved_context():
+                vae_cond=tensor_conditions(model,leaf,a.frames,'vae')['y']
             g_vae,=torch.autograd.grad(vae_cond,leaf,grad_outputs=gy_total)
             del vae_cond,gy_total
-            clip_cond=tensor_conditions(model,leaf,a.frames,'clip')['clip_fea']
+            with saved_context():
+                clip_cond=tensor_conditions(model,leaf,a.frames,'clip')['clip_fea']
             g_clip,=torch.autograd.grad(clip_cond,leaf,grad_outputs=gclip_total)
             grad=g_vae+g_clip
             if not torch.isfinite(grad).all() or grad.abs().max().item()==0:raise RuntimeError('Invalid/zero RGB input gradient')

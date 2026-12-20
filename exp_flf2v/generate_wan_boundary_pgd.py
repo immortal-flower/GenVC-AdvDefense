@@ -23,6 +23,37 @@ sys.path.insert(0,str(ROOT))
 from run_flf2v_experiment import load_yuv420_frames, resize_frames, compress_boundary_frame
 from sde_rf_wan.wan_flf2v_wrapper import WanFLF2VWrapper
 from probe_wan_condition_grad import checkpoint_blocks
+import wan.modules.model as wan_attention_model
+
+
+def cartesian_mean_logit(q, k):
+    """Exact mean of all pre-softmax QK logits without an O(tokens²) matrix."""
+    q_mean = q.float().mean(dim=1)
+    k_mean = k.float().mean(dim=1)
+    return ((q_mean * k_mean).sum(dim=-1) / q.shape[-1] ** .5).mean()
+
+
+def attention_objective(forward):
+    """Collect FLF2V image-cross and video-self logits during one Wan forward."""
+    original = wan_attention_model.flash_attention
+    image, video = [], []
+    def measured(*args, **kw):
+        q = kw.get('q', args[0] if len(args) > 0 else None)
+        k = kw.get('k', args[1] if len(args) > 1 else None)
+        if q is not None and k is not None and q.ndim == k.ndim == 4:
+            if 'window_size' in kw and q.shape[1] == k.shape[1]:
+                video.append(cartesian_mean_logit(q, k))
+            elif k.shape[1] == 514 and kw.get('k_lens') is None:
+                image.append(cartesian_mean_logit(q, k))
+        return original(*args, **kw)
+    wan_attention_model.flash_attention = measured
+    try:
+        forward()
+    finally:
+        wan_attention_model.flash_attention = original
+    if not image or not video:
+        raise RuntimeError(f'Missing FLF2V attention observations: image={len(image)}, self={len(video)}')
+    return torch.stack(image).mean(), torch.stack(video).mean(), len(image), len(video)
 
 
 def tensor_conditions(model, pixels, frames, branch='both'):
@@ -53,6 +84,8 @@ def main():
     p.add_argument('--frames',type=int,default=33);p.add_argument('--source_frames',type=int,default=33)
     p.add_argument('--start_gop',type=int,default=0)
     p.add_argument('--steps',type=int,default=8);p.add_argument('--epsilon',type=float,default=2)
+    p.add_argument('--objective',choices=['velocity','two','three'],default='velocity')
+    p.add_argument('--beta',type=float,default=1.0)
     p.add_argument('--alpha',type=float,default=0.5)
     p.add_argument('--times',type=float,nargs='+',default=[0.25,0.5,0.75])
     p.add_argument('--initial_attack_file',default=None,
@@ -62,7 +95,7 @@ def main():
     a=p.parse_args()
     if (a.height%16 or a.width%16 or (a.frames-1)%4 or a.frames<5
             or a.source_frames<a.frames or a.steps<1 or a.epsilon<=0
-            or a.alpha<=0 or a.start_gop<0 or not a.times or any(not 0<t<1 for t in a.times)):
+            or a.alpha<=0 or a.beta<0 or a.start_gop<0 or not a.times or any(not 0<t<1 for t in a.times)):
         p.error('Invalid dimensions or optimization parameters')
     if torch.cuda.device_count()<2:raise RuntimeError('Requires two GPUs')
     out=Path(a.output);out.parent.mkdir(parents=True,exist_ok=True)
@@ -153,13 +186,22 @@ def main():
             for time_value,x_t,baseline in states:
                 y=cond['y'].detach().to('cuda:0').requires_grad_(True)
                 clip=cond['clip_fea'].detach().to('cuda:0').requires_grad_(True)
-                velocity=model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip))
-                loss=(velocity-baseline).square().mean()/len(states)
+                if a.objective == 'velocity':
+                    velocity=model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip))
+                    loss=(velocity-baseline).square().mean()/len(states)
+                else:
+                    image_logit,self_logit,image_calls,self_calls=attention_objective(
+                        lambda: model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip)))
+                    dy=(y[4:].float()-base['y'][4:].to(y.device).float()).square().sum()/(
+                        base['y'][4:].float().square().sum().to(y.device)+1e-12)
+                    loss=(image_logit-self_logit+(a.beta*dy if a.objective=='three' else 0))/len(states)
                 gy,gclip=torch.autograd.grad(loss,(y,clip))
                 time_losses[str(time_value)]=float(loss.detach()*len(states))
                 gy_total+=gy.detach().to('cuda:1')
                 gclip_total+=gclip.detach().to('cuda:1')
-                del velocity,loss,y,clip,gy,gclip
+                if a.objective == 'velocity': del velocity
+                else: del image_logit,self_logit,dy
+                del loss,y,clip,gy,gclip
             del cond
             # Rebuild each smaller encoder graph separately and apply its VJP.
             leaf=pixels.detach().requires_grad_(True)
@@ -170,7 +212,8 @@ def main():
             g_clip,=torch.autograd.grad(clip_cond,leaf,grad_outputs=gclip_total)
             grad=g_vae+g_clip
             if not torch.isfinite(grad).all() or grad.abs().max().item()==0:raise RuntimeError('Invalid/zero RGB input gradient')
-            delta=(delta+alpha*grad.sign()).clamp(-eps,eps).detach()
+            direction=1 if a.objective=='velocity' else -1
+            delta=(delta+direction*alpha*grad.sign()).clamp(-eps,eps).detach()
             row=dict(step=step+1,mean_velocity_shift_MSE=float(np.mean(list(time_losses.values()))),
                      per_time_velocity_shift_MSE=time_losses,pixel_grad_max=float(grad.abs().max()),
                      vae_pixel_grad_mean=float(g_vae.abs().mean()),clip_pixel_grad_mean=float(g_clip.abs().mean()))

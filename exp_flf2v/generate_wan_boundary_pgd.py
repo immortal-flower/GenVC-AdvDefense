@@ -51,6 +51,7 @@ def main():
     p.add_argument('--height',type=int,default=128);p.add_argument('--width',type=int,default=224)
     p.add_argument('--source_height',type=int,default=720);p.add_argument('--source_width',type=int,default=1280)
     p.add_argument('--frames',type=int,default=33);p.add_argument('--source_frames',type=int,default=33)
+    p.add_argument('--start_gop',type=int,default=0)
     p.add_argument('--steps',type=int,default=8);p.add_argument('--epsilon',type=float,default=2)
     p.add_argument('--alpha',type=float,default=0.5)
     p.add_argument('--times',type=float,nargs='+',default=[0.25,0.5,0.75])
@@ -61,7 +62,7 @@ def main():
     a=p.parse_args()
     if (a.height%16 or a.width%16 or (a.frames-1)%4 or a.frames<5
             or a.source_frames<a.frames or a.steps<1 or a.epsilon<=0
-            or a.alpha<=0 or not a.times or any(not 0<t<1 for t in a.times)):
+            or a.alpha<=0 or a.start_gop<0 or not a.times or any(not 0<t<1 for t in a.times)):
         p.error('Invalid dimensions or optimization parameters')
     if torch.cuda.device_count()<2:raise RuntimeError('Requires two GPUs')
     out=Path(a.output);out.parent.mkdir(parents=True,exist_ok=True)
@@ -70,7 +71,7 @@ def main():
     def save():out.with_suffix('.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     save()
     try:
-        source=resize_frames(load_yuv420_frames(a.data,a.source_frames),a.source_width,a.source_height)
+        source=resize_frames(load_yuv420_frames(a.data,a.source_frames,start_frame=a.start_gop*(a.source_frames-1)),a.source_width,a.source_height)
         if len(source)!=a.source_frames:raise ValueError('Not enough source frames')
         indices=np.linspace(0,a.source_frames-1,a.frames).round().astype(int).tolist()
         report['source_frame_indices']=indices

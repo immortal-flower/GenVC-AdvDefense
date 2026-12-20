@@ -30,17 +30,43 @@ import wan.modules.model as wan_attention_model
 
 def cartesian_mean_logit(q, k):
     """Exact mean of all pre-softmax QK logits without an O(tokens²) matrix."""
-    q_mean = q.float().mean(dim=1)
-    k_mean = k.float().mean(dim=1)
+    q_mean = q.mean(dim=1, dtype=torch.float32)
+    k_mean = k.mean(dim=1, dtype=torch.float32)
     return ((q_mean * k_mean).sum(dim=-1) / q.shape[-1] ** .5).mean()
 
 
+class _BlockOutputs(torch.autograd.Function):
+    """Wait for downstream gradients before replaying a block's logit branches."""
+
+    @staticmethod
+    def forward(ctx, hidden, image, video):
+        ctx.set_materialize_grads(False)
+        return hidden, image, video
+
+    @staticmethod
+    def backward(ctx, hidden_grad, image_grad, video_grad):
+        return hidden_grad, image_grad, video_grad
+
+
 @contextmanager
-def attention_objective(forward, reduction_device):
+def attention_objective(forward, reduction_device, blocks):
     """Keep the same differentiable logit operations active through recomputation."""
     original = wan_attention_model.flash_attention
     image, video = [], []
     collecting = True
+    handles = []
+    grouped = 0
+
+    def group_outputs(module, inputs, hidden):
+        nonlocal grouped
+        if not collecting:
+            return
+        if len(image) != grouped + 1 or len(video) != grouped + 1:
+            raise RuntimeError(f'Expected one image and self attention pair in block {grouped}')
+        hidden, image[-1], video[-1] = _BlockOutputs.apply(hidden, image[-1], video[-1])
+        grouped += 1
+        return hidden
+
     def measured(*args, **kw):
         q = kw.get('q', args[0] if len(args) > 0 else None)
         k = kw.get('k', args[1] if len(args) > 1 else None)
@@ -56,6 +82,8 @@ def attention_objective(forward, reduction_device):
         return original(*args, **kw)
     wan_attention_model.flash_attention = measured
     try:
+        for block in blocks:
+            handles.append(block.register_forward_hook(group_outputs))
         forward()
         # Checkpoint replay must compute the logits too, but only the original
         # forward contributes observations to the objective.
@@ -66,6 +94,8 @@ def attention_objective(forward, reduction_device):
         video_mean = torch.stack([v.to(reduction_device) for v in video]).mean()
         yield image_mean, video_mean
     finally:
+        for handle in handles:
+            handle.remove()
         wan_attention_model.flash_attention = original
 
 
@@ -172,9 +202,11 @@ def load_runtime(a):
         model.text_encoder.model.to('cpu')
     gc.collect();torch.cuda.empty_cache()
     checkpoint_blocks(model.model)
+    # Leave extra headroom on the input GPU during multi-block backward.
+    gpu0_budget = '16GiB' if a.resolution_batch and a.gpu0_memory == '20GiB' else a.gpu0_memory
     mapping=infer_auto_device_map(
         model.model,
-        max_memory={0:a.gpu0_memory,1:a.gpu1_memory},
+        max_memory={0:gpu0_budget,1:a.gpu1_memory},
         no_split_module_classes=['WanAttentionBlock'],
     )
     if any(v not in [0,1,'cuda:0','cuda:1'] for v in mapping.values()):raise RuntimeError(f'Non-GPU DiT mapping: {mapping}')
@@ -184,7 +216,7 @@ def load_runtime(a):
     model.vae.model.to('cuda:1').requires_grad_(False)
     model.clip.model.to('cuda:1').requires_grad_(False)
     print(f'Shared model ready in {perf_counter() - started:.1f}s', flush=True)
-    return dict(model=model, embeds=[u.to('cuda:0') for u in embeds],
+    return dict(model=model, embeds=[u.to('cuda:0') for u in embeds], gpu0_budget=gpu0_budget,
                 device_map={k: str(v) for k, v in mapping.items()})
 
 
@@ -196,6 +228,18 @@ def run_candidate(a, runtime):
         tmp = out.with_suffix('.json.tmp')
         tmp.write_text(json.dumps(report, indent=2), encoding='utf-8')
         tmp.replace(out.with_suffix('.json'))
+    def record_peaks():
+        report['gpu_peak_MiB'] = {
+            str(device): dict(
+                allocated=round(torch.cuda.max_memory_allocated(device) / 2**20, 1),
+                reserved=round(torch.cuda.max_memory_reserved(device) / 2**20, 1))
+            for device in (0, 1)
+        }
+        print('PyTorch GPU peaks (MiB):', report['gpu_peak_MiB'], flush=True)
+
+    for device in (0, 1):
+        torch.cuda.reset_peak_memory_stats(device)
+    report['includes_model_loading'] = not runtime
     save()
     try:
         source=resize_frames(load_yuv420_frames(a.data,a.source_frames,start_frame=a.start_gop*(a.source_frames-1)),a.source_width,a.source_height)
@@ -209,6 +253,10 @@ def run_candidate(a, runtime):
         model = runtime['model']
         embeds = runtime['embeds']
         report['device_map'] = runtime['device_map']
+        report['effective_gpu0_memory'] = runtime['gpu0_budget']
+        report['cpu_saved_tensors'] = bool(a.resolution_batch and a.height >= 192)
+        print(f"GPU0 weight budget={runtime['gpu0_budget']}, CPU saved tensors={report['cpu_saved_tensors']}", flush=True)
+        save()
         model.device = torch.device('cuda:1')
         try:
             with torch.no_grad():
@@ -272,9 +320,16 @@ def run_candidate(a, runtime):
                     loss=(velocity-baseline).square().mean()/len(states)
                     gy,gclip=torch.autograd.grad(loss,(y,clip))
                 else:
+                    def forward_with_saved_inputs():
+                        # The inner checkpoint hooks still control block replay.
+                        # Offload the inputs retained between blocks to host RAM.
+                        if report['cpu_saved_tensors']:
+                            with torch.autograd.graph.save_on_cpu(pin_memory=False):
+                                return model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip))
+                        return model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip))
                     with attention_objective(
-                        lambda: model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip)),
-                        reduction_device=y.device) as (image_logit, self_logit):
+                        forward_with_saved_inputs,
+                        reduction_device=y.device, blocks=model.model.blocks) as (image_logit, self_logit):
                         dy=(y[4:].float()-base['y'][4:].to(y.device).float()).square().sum()/(
                             base['y'][4:].float().square().sum().to(y.device)+1e-12)
                         loss=(image_logit-self_logit+(a.beta*dy if a.objective=='three' else 0))/len(states)
@@ -347,10 +402,14 @@ def run_candidate(a, runtime):
         tmp = out.with_suffix('.tmp.npz')
         np.savez_compressed(tmp, delta=full_delta)
         tmp.replace(out)
+        record_peaks()
         save()
         print(f'Saved {out}; {json.dumps({k:v for k,v in report.items() if k!="history"})}',flush=True)
     except Exception as e:
-        report['status']='failed';report['error']=str(e);save();raise
+        report['status']='failed';report['error']=str(e)
+        record_peaks()
+        save()
+        raise
 
 
 if __name__=='__main__':main()

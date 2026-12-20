@@ -1,0 +1,14 @@
+{
+  "sequence": "Beauty",
+  "gops": [0, 1, 2],
+  "source_yuv": "D:/yzb and lmk/dataset-720P/UVG/Beauty_720p.yuv",
+  "epsilon_pixel": 4,
+  "artifact_root": "exp_flf2v/results_720p/beauty_independent_candidates",
+  "paths": {
+    "clean": {
+      "metrics.json": "exp_flf2v/results_720p/anchor_sensitivity_20261219_210821_575/clean/Beauty/gop{gop}/metrics.json",
+      "reconstructed.mp4": "exp_flf2v/results_720p/anchor_sensitivity_20261219_210821_575/clean/Beauty/gop{gop}/reconstructed.mp4",
+      "attention.json": "exp_flf2v/results_720p/saved_attention_20261219_234856_447/clean_gop{gop}-attention.json"
+    }
+  }
+}

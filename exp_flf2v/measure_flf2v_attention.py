@@ -31,9 +31,12 @@ def rms(x):
 def main():
     parser = argparse.ArgumentParser(description=__doc__, add_help=False)
     parser.add_argument("--diagnostic-out", required=True, type=Path)
+    parser.add_argument("--diagnostic-y-out", type=Path, help="Optionally archive the measured condition tensor for offline comparison; one decode only")
     args, rest = parser.parse_known_args()
     if args.diagnostic_out.exists():
         parser.error("diagnostic output already exists")
+    if args.diagnostic_y_out and (args.diagnostic_y_out.suffix != ".npy" or args.diagnostic_y_out.exists()):
+        parser.error("y archive must be a new .npy path")
 
     # Import runner first, so its normal module path setup is performed.
     import run_flf2v_experiment as runner
@@ -44,6 +47,8 @@ def main():
     reports = []
 
     def measured_decode(pipe, model, step_data, flf2v_cond, *a, **kw):
+        if args.diagnostic_y_out and reports:
+            raise RuntimeError("Use one GOP per run when archiving y")
         observations = []
 
         def observe(*inputs, **options):
@@ -95,6 +100,11 @@ def main():
                 f: sum(v[f] for v in subset) / len(subset) for f in fields
             }
         reports.append(entry)
+        if args.diagnostic_y_out:
+            import numpy as np
+            args.diagnostic_y_out.parent.mkdir(parents=True, exist_ok=True)
+            with args.diagnostic_y_out.open("xb") as f:
+                np.save(f, y.detach().float().cpu().numpy(), allow_pickle=False)
         args.diagnostic_out.parent.mkdir(parents=True, exist_ok=True)
         temp = args.diagnostic_out.with_suffix(".tmp.json")
         temp.write_text(json.dumps(reports, indent=2), encoding="utf-8")

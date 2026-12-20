@@ -1,0 +1,7 @@
+Sequence,GOP,Group,PSNR_dB,AlexLPIPS,BPP,Provenance
+Beauty,0,clean,33.89,0.0931,0.00334,user_reported_paired_csv
+Beauty,0,gray_anchor_control,20.88,0.6073,0.00334,user_reported_paired_csv
+Beauty,1,clean,34.00,0.0907,0.00334,user_reported_paired_csv
+Beauty,1,gray_anchor_control,21.36,0.5761,0.00334,user_reported_paired_csv
+Beauty,2,clean,34.03,0.0951,0.00334,user_reported_paired_csv
+Beauty,2,gray_anchor_control,21.45,0.3893,0.00334,user_reported_paired_csv

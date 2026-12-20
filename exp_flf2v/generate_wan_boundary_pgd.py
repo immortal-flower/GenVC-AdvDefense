@@ -33,7 +33,7 @@ def cartesian_mean_logit(q, k):
     return ((q_mean * k_mean).sum(dim=-1) / q.shape[-1] ** .5).mean()
 
 
-def attention_objective(forward):
+def attention_objective(forward, reduction_device):
     """Collect FLF2V image-cross and video-self logits during one Wan forward."""
     original = wan_attention_model.flash_attention
     image, video = [], []
@@ -53,7 +53,12 @@ def attention_objective(forward):
         wan_attention_model.flash_attention = original
     if not image or not video:
         raise RuntimeError(f'Missing FLF2V attention observations: image={len(image)}, self={len(video)}')
-    return torch.stack(image).mean(), torch.stack(video).mean(), len(image), len(video)
+    # Dispatch places different blocks on different GPUs. Copy only scalar
+    # logits to the condition device; Tensor.to preserves their autograd graph.
+    # Never use detach/item/torch.tensor(list) for this differentiable reduction.
+    image_mean = torch.stack([v.to(reduction_device) for v in image]).mean()
+    video_mean = torch.stack([v.to(reduction_device) for v in video]).mean()
+    return image_mean, video_mean, len(image), len(video)
 
 
 def tensor_conditions(model, pixels, frames, branch='both'):
@@ -191,7 +196,8 @@ def main():
                     loss=(velocity-baseline).square().mean()/len(states)
                 else:
                     image_logit,self_logit,image_calls,self_calls=attention_objective(
-                        lambda: model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip)))
+                        lambda: model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip)),
+                        reduction_device=y.device)
                     dy=(y[4:].float()-base['y'][4:].to(y.device).float()).square().sum()/(
                         base['y'][4:].float().square().sum().to(y.device)+1e-12)
                     loss=(image_logit-self_logit+(a.beta*dy if a.objective=='three' else 0))/len(states)

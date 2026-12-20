@@ -8,6 +8,7 @@ joint VAE-target plus Wan-condition perturbation. This remains a reduced-
 resolution RF-state surrogate, not differentiation through codebook search.
 """
 import argparse
+from contextlib import contextmanager
 from time import perf_counter
 import gc
 import json
@@ -34,32 +35,38 @@ def cartesian_mean_logit(q, k):
     return ((q_mean * k_mean).sum(dim=-1) / q.shape[-1] ** .5).mean()
 
 
+@contextmanager
 def attention_objective(forward, reduction_device):
-    """Collect FLF2V image-cross and video-self logits during one Wan forward."""
+    """Keep the same differentiable logit operations active through recomputation."""
     original = wan_attention_model.flash_attention
     image, video = [], []
+    collecting = True
     def measured(*args, **kw):
         q = kw.get('q', args[0] if len(args) > 0 else None)
         k = kw.get('k', args[1] if len(args) > 1 else None)
         if q is not None and k is not None and q.ndim == k.ndim == 4:
             if 'window_size' in kw and q.shape[1] == k.shape[1]:
-                video.append(cartesian_mean_logit(q, k))
+                logit = cartesian_mean_logit(q, k)
+                if collecting:
+                    video.append(logit)
             elif k.shape[1] == 514 and kw.get('k_lens') is None:
-                image.append(cartesian_mean_logit(q, k))
+                logit = cartesian_mean_logit(q, k)
+                if collecting:
+                    image.append(logit)
         return original(*args, **kw)
     wan_attention_model.flash_attention = measured
     try:
         forward()
+        # Checkpoint replay must compute the logits too, but only the original
+        # forward contributes observations to the objective.
+        collecting = False
+        if not image or not video:
+            raise RuntimeError(f'Missing FLF2V attention observations: image={len(image)}, self={len(video)}')
+        image_mean = torch.stack([v.to(reduction_device) for v in image]).mean()
+        video_mean = torch.stack([v.to(reduction_device) for v in video]).mean()
+        yield image_mean, video_mean
     finally:
         wan_attention_model.flash_attention = original
-    if not image or not video:
-        raise RuntimeError(f'Missing FLF2V attention observations: image={len(image)}, self={len(video)}')
-    # Dispatch places different blocks on different GPUs. Copy only scalar
-    # logits to the condition device; Tensor.to preserves their autograd graph.
-    # Never use detach/item/torch.tensor(list) for this differentiable reduction.
-    image_mean = torch.stack([v.to(reduction_device) for v in image]).mean()
-    video_mean = torch.stack([v.to(reduction_device) for v in video]).mean()
-    return image_mean, video_mean, len(image), len(video)
 
 
 def tensor_conditions(model, pixels, frames, branch='both'):
@@ -263,14 +270,15 @@ def run_candidate(a, runtime):
                 if a.objective == 'velocity':
                     velocity=model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip))
                     loss=(velocity-baseline).square().mean()/len(states)
+                    gy,gclip=torch.autograd.grad(loss,(y,clip))
                 else:
-                    image_logit,self_logit,image_calls,self_calls=attention_objective(
+                    with attention_objective(
                         lambda: model.predict_velocity_with_grad(x_t,time_value,embeds,dict(y=y,clip_fea=clip)),
-                        reduction_device=y.device)
-                    dy=(y[4:].float()-base['y'][4:].to(y.device).float()).square().sum()/(
-                        base['y'][4:].float().square().sum().to(y.device)+1e-12)
-                    loss=(image_logit-self_logit+(a.beta*dy if a.objective=='three' else 0))/len(states)
-                gy,gclip=torch.autograd.grad(loss,(y,clip))
+                        reduction_device=y.device) as (image_logit, self_logit):
+                        dy=(y[4:].float()-base['y'][4:].to(y.device).float()).square().sum()/(
+                            base['y'][4:].float().square().sum().to(y.device)+1e-12)
+                        loss=(image_logit-self_logit+(a.beta*dy if a.objective=='three' else 0))/len(states)
+                        gy,gclip=torch.autograd.grad(loss,(y,clip))
                 time_losses[str(time_value)]=float(loss.detach()*len(states))
                 gy_total+=gy.detach().to('cuda:1')
                 gclip_total+=gclip.detach().to('cuda:1')

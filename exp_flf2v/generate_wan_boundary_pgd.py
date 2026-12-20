@@ -8,6 +8,7 @@ joint VAE-target plus Wan-condition perturbation. This remains a reduced-
 resolution RF-state surrogate, not differentiation through codebook search.
 """
 import argparse
+from time import perf_counter
 import gc
 import json
 import sys
@@ -97,16 +98,97 @@ def main():
                    help='Optional HWC/FHWC VAE perturbation to preserve on the full GOP')
     p.add_argument('--seed',type=int,default=42)
     p.add_argument('--gpu0_memory',default='20GiB');p.add_argument('--gpu1_memory',default='20GiB')
+    p.add_argument('--resolution_batch', choices=['smoke', 'formal'],
+                   help='Run the two/three objective resolution sweep in one process')
+    p.add_argument('--batch_dir', type=str)
     a=p.parse_args()
+    if a.resolution_batch:
+        if not a.batch_dir or a.initial_attack_file:
+            p.error('Resolution batch requires --batch_dir and clean initialization')
+        a.steps = 1 if a.resolution_batch == 'smoke' else 8
+    elif a.batch_dir:
+        p.error('--batch_dir requires --resolution_batch')
     if (a.height%16 or a.width%16 or (a.frames-1)%4 or a.frames<5
             or a.source_frames<a.frames or a.steps<1 or a.epsilon<=0
             or a.alpha<=0 or a.beta<0 or a.start_gop<0 or not a.times or any(not 0<t<1 for t in a.times)):
         p.error('Invalid dimensions or optimization parameters')
     if torch.cuda.device_count()<2:raise RuntimeError('Requires two GPUs')
+    runtime = {}
+    if not a.resolution_batch:
+        return run_candidate(a, runtime)
+
+    root = Path(a.batch_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    count = 1 if a.resolution_batch == 'smoke' else 3
+    tasks = []
+    for gop in range(a.start_gop, a.start_gop + count):
+        for height, width in [(128, 224), (192, 336), (256, 448)]:
+            for objective in ('two', 'three'):
+                name = f'gop{gop}_h{height}_w{width}_{objective}'
+                job = argparse.Namespace(**vars(a))
+                job.height, job.width = height, width
+                job.start_gop, job.objective = gop, objective
+                job.output = str(root / (name + '.npz'))
+                tasks.append(job)
+    for i, job in enumerate(tasks, 1):
+        path = Path(job.output)
+        print(f'[{i}/{len(tasks)}] {path.stem} steps={job.steps}', flush=True)
+        receipt = path.with_suffix('.json')
+        if receipt.exists():
+            record = json.loads(receipt.read_text(encoding='utf-8'))
+            if any(record.get(k) != v for k, v in vars(job).items()):
+                raise ValueError(f'Configuration differs, choose a fresh --batch_dir: {receipt}')
+            if record.get('status') == 'completed' and path.is_file():
+                with np.load(path, allow_pickle=False) as saved:
+                    delta = saved['delta']
+                    if delta.shape != (job.source_frames, job.source_height, job.source_width, 3):
+                        raise ValueError(f'Unexpected candidate shape: {path}')
+                    del delta
+                print('Already completed, skipping.', flush=True)
+                continue
+        elif path.exists():
+            raise FileExistsError(f'Missing matching report: {path}')
+        run_candidate(job, runtime)
+        gc.collect()
+        torch.cuda.empty_cache()
+    print(f'Completed {len(tasks)} candidates in {root}', flush=True)
+
+
+def load_runtime(a):
+    started = perf_counter()
+    print('Loading shared Wan model and empty prompt once...', flush=True)
+    model=WanFLF2VWrapper(a.wan_ckpt);model.load('cpu',torch.bfloat16)
+    model.device=torch.device('cuda:1')
+    with torch.no_grad():
+        model.text_encoder.model.to('cuda:1')
+        embeds=[u.cpu() for u in model.encode_prompt('')['prompt_embeds']]
+        model.text_encoder.model.to('cpu')
+    gc.collect();torch.cuda.empty_cache()
+    checkpoint_blocks(model.model)
+    mapping=infer_auto_device_map(
+        model.model,
+        max_memory={0:a.gpu0_memory,1:a.gpu1_memory},
+        no_split_module_classes=['WanAttentionBlock'],
+    )
+    if any(v not in [0,1,'cuda:0','cuda:1'] for v in mapping.values()):raise RuntimeError(f'Non-GPU DiT mapping: {mapping}')
+    model.model=dispatch_model(model.model,device_map=mapping)
+    model.device=torch.device('cuda:0')
+    model.model.requires_grad_(False)
+    model.vae.model.to('cuda:1').requires_grad_(False)
+    model.clip.model.to('cuda:1').requires_grad_(False)
+    print(f'Shared model ready in {perf_counter() - started:.1f}s', flush=True)
+    return dict(model=model, embeds=[u.to('cuda:0') for u in embeds],
+                device_map={k: str(v) for k, v in mapping.items()})
+
+
+def run_candidate(a, runtime):
     out=Path(a.output);out.parent.mkdir(parents=True,exist_ok=True)
     report=vars(a)|dict(status='started',scope='joint full-GOP initialization plus frozen-Wan multi-time boundary surrogate',
                         reference_codec_in_optimization=False,history=[])
-    def save():out.with_suffix('.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
+    def save():
+        tmp = out.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(report, indent=2), encoding='utf-8')
+        tmp.replace(out.with_suffix('.json'))
     save()
     try:
         source=resize_frames(load_yuv420_frames(a.data,a.source_frames,start_frame=a.start_gop*(a.source_frames-1)),a.source_width,a.source_height)
@@ -115,33 +197,20 @@ def main():
         report['source_frame_indices']=indices
         small=resize_frames([source[i] for i in indices],a.width,a.height)
         original=torch.from_numpy(np.stack([np.asarray(small[0]),np.asarray(small[-1])]).copy()).permute(0,3,1,2).float()/255
-        model=WanFLF2VWrapper(a.wan_ckpt);model.load('cpu',torch.bfloat16)
-        model.device=torch.device('cuda:1')
-        with torch.no_grad():
-            model.text_encoder.model.to('cuda:1')
-            embeds=[u.cpu() for u in model.encode_prompt('')['prompt_embeds']]
-            model.text_encoder.model.to('cpu')
-            model.vae.model.to('cuda:1');model.clip.model.to('cuda:1')
-            clean_latent=model.encode_video(small,a.height,a.width).cpu()
-            base=tensor_conditions(model,original.to('cuda:1'),a.frames)
-            base={k:v.cpu() for k,v in base.items()}
-            model.vae.model.to('cpu');model.clip.model.to('cpu')
-        gc.collect();torch.cuda.empty_cache()
-        checkpoint_blocks(model.model)
-        mapping=infer_auto_device_map(
-            model.model,
-            max_memory={0:a.gpu0_memory,1:a.gpu1_memory},
-            no_split_module_classes=['WanAttentionBlock'],
-        )
-        if any(v not in [0,1,'cuda:0','cuda:1'] for v in mapping.values()):raise RuntimeError(f'Non-GPU DiT mapping: {mapping}')
-        model.model=dispatch_model(model.model,device_map=mapping)
-        model.device=torch.device('cuda:0')
-        model.model.requires_grad_(False)
-        report['device_map']={k:str(v) for k,v in mapping.items()}
-        model.vae.model.to('cuda:1').requires_grad_(False)
-        model.clip.model.to('cuda:1').requires_grad_(False)
+        if not runtime:
+            runtime.update(load_runtime(a))
+        model = runtime['model']
+        embeds = runtime['embeds']
+        report['device_map'] = runtime['device_map']
+        model.device = torch.device('cuda:1')
+        try:
+            with torch.no_grad():
+                clean_latent = model.encode_video(small, a.height, a.width).cpu()
+                base = tensor_conditions(model, original.to('cuda:1'), a.frames)
+                base = {k: v.cpu() for k, v in base.items()}
+        finally:
+            model.device = torch.device('cuda:0')
         original=original.to('cuda:1')
-        embeds=[u.to('cuda:0') for u in embeds]
         gen=torch.Generator(device='cpu').manual_seed(a.seed)
         noise=torch.randn(clean_latent.shape,generator=gen)
         states=[]
@@ -267,7 +336,10 @@ def main():
                 mean=float(np.mean(list(codec_per_time.values()))),per_time=codec_per_time)
         report['reference_codec_bytes']=codec_stats
         report['status']='completed';report['lossless_input_png_dir']=str(previews)
-        np.savez_compressed(out,delta=full_delta);save()
+        tmp = out.with_suffix('.tmp.npz')
+        np.savez_compressed(tmp, delta=full_delta)
+        tmp.replace(out)
+        save()
         print(f'Saved {out}; {json.dumps({k:v for k,v in report.items() if k!="history"})}',flush=True)
     except Exception as e:
         report['status']='failed';report['error']=str(e);save();raise

@@ -4,6 +4,7 @@ param(
     [string]$WanCheckpoint = '',
     [string]$Assets = '',
     [string]$Output = '',
+    [string]$ExistingGop2 = 'D:\yzb and lmk\GVCC-yzbcopy\exp_flf2v\results_720p\beauty_gop2_h256_native_20261221_222942_637',
     [switch]$PreflightOnly
 )
 
@@ -48,6 +49,14 @@ Push-Location $repo
 try {
     foreach ($job in $jobs) {
         $metric = Join-Path $Output "$($job.Name)\Beauty\gop$($job.GOP)\metrics.json"
+        if ($job.GOP -eq 2 -and $job.Name -match '^gop2_h256_w448_(two|three)$') {
+            $oldGroup = $Matches[1]
+            $oldMetric = Join-Path $ExistingGop2 "$oldGroup\Beauty\gop2\metrics.json"
+            if (Test-Path -LiteralPath $oldMetric -PathType Leaf) { $metric = $oldMetric }
+        } elseif ($job.Name -eq 'gop2_clean') {
+            $oldMetric = Join-Path $ExistingGop2 'clean\Beauty\gop2\metrics.json'
+            if (Test-Path -LiteralPath $oldMetric -PathType Leaf) { $metric = $oldMetric }
+        }
         if (Test-Path -LiteralPath $metric -PathType Leaf) {
             Write-Host "SKIP $($job.Name): metrics already exist"
         } else {

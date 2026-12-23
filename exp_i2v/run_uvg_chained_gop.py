@@ -125,19 +125,28 @@ def prepare_dual_gpu_inference(model):
 
         model.clip.visual = clip_visual_on_gpu1
 
+    vae = model.vae
+    vae_model = vae.model
+    cpu_scale = [value.cpu() for value in vae.scale]
+
+    def offload_vae():
+        vae.scale = cpu_scale
+        vae_model.cpu()
+
     for phase in ("encode", "decode"):
-        original_vae_phase = getattr(model.vae, phase)
-        vae_model = model.vae.model
+        original_vae_phase = getattr(vae, phase)
 
         def vae_phase_on_gpu1(values, *args, _original=original_vae_phase, **kwargs):
             try:
                 torch.cuda.empty_cache()
                 vae_model.to("cuda:1")
+                # WanVAE stores these as a plain list outside the nn.Module.
+                vae.scale = [value.to("cuda:1") for value in cpu_scale]
                 gpu_values = [value.to("cuda:1") for value in values]
                 outputs = _original(gpu_values, *args, **kwargs)
                 return [value.to("cuda:0") for value in outputs]
             except torch.cuda.OutOfMemoryError:
-                vae_model.cpu()
+                offload_vae()
                 vae_model.clear_cache()
                 torch.cuda.empty_cache()
                 cpu_outputs = []
@@ -145,10 +154,10 @@ def prepare_dual_gpu_inference(model):
                     cpu_outputs.extend(_original([value.cpu()], *args, **kwargs))
                 return [value.to("cuda:0") for value in cpu_outputs]
             finally:
-                vae_model.cpu()
+                offload_vae()
                 torch.cuda.empty_cache()
 
-        setattr(model.vae, phase, vae_phase_on_gpu1)
+        setattr(vae, phase, vae_phase_on_gpu1)
 
     model.model.cpu = lambda *args, **kwargs: model.model
     model.model.to = lambda *args, **kwargs: model.model

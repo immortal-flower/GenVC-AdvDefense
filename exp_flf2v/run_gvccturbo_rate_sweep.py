@@ -20,6 +20,44 @@ SEQUENCES = ("Beauty", "Bosphorus", "HoneyBee", "Jockey", "ReadySteadyGo", "Shak
 FORMATS = ("fixed-width", "rice", "tdc3")
 
 
+def chunked_rope(x, grid_sizes, freqs):
+    import torch
+
+    heads, pairs = x.size(2), x.size(3) // 2
+    axis = pairs // 3
+    temporal, vertical, horizontal = freqs.split([pairs - 2 * axis, axis, axis], dim=1)
+    output = torch.empty_like(x, dtype=torch.float32)
+    for i, (frames, height, width) in enumerate(grid_sizes.tolist()):
+        length = frames * height * width
+        for start in range(0, length, 512):
+            stop = min(start + 512, length)
+            positions = torch.arange(start, stop, device=freqs.device)
+            phase = torch.cat((temporal[positions // (height * width)],
+                               vertical[positions // width % height],
+                               horizontal[positions % width]), dim=-1)
+            values = x[i, start:stop].double().reshape(stop - start, heads, pairs, 2)
+            rotated = torch.view_as_complex(values) * phase[:, None, :]
+            output[i, start:stop].copy_(torch.view_as_real(rotated).flatten(2))
+        output[i, length:].copy_(x[i, length:])
+    return output
+
+
+def chunk_ffn(transformer):
+    for block in transformer.blocks:
+        ffn = block.ffn
+        original = ffn.forward
+
+        def forward(x, original=original):
+            first = original(x[:, :512])
+            output = first.new_empty((first.size(0), x.size(1), first.size(2)))
+            output[:, :512].copy_(first)
+            for start in range(512, x.size(1), 512):
+                output[:, start:start + 512].copy_(original(x[:, start:start + 512]))
+            return output
+
+        ffn.forward = forward
+
+
 def load_codec(path, name):
     spec = importlib.util.spec_from_file_location(name, path / "sde_rf_wan/turbo_codebook.py")
     module = importlib.util.module_from_spec(spec)
@@ -43,6 +81,13 @@ def run_child(upstream, runner, arguments):
     if runner.name == "run_flf2v_experiment.py":
         from sde_rf_wan import wan_flf2v_wrapper
 
+        high_resolution = arguments[arguments.index("--height") + 1] == "1088"
+        if high_resolution:
+            import torch
+            from wan.modules import model as wan_model
+
+            wan_model.rope_apply = torch.amp.autocast("cuda", enabled=False)(chunked_rope)
+
         load_helpers = runpy.run_path(str(ROOT / "exp_i2v/run_uvg_chained_gop.py"))
         dispatch = load_helpers["prepare_dual_gpu_inference"]
         original_wrapper = wan_flf2v_wrapper.WanFLF2VWrapper
@@ -50,7 +95,9 @@ def run_child(upstream, runner, arguments):
         class DualGPUFLF2VWrapper(original_wrapper):
             def load(self, device, dtype, **kwargs):
                 super().load("cpu", dtype, **kwargs)
-                dispatch(self)
+                if high_resolution:
+                    chunk_ffn(self.model)
+                dispatch(self, balanced=high_resolution)
 
         wan_flf2v_wrapper.WanFLF2VWrapper = DualGPUFLF2VWrapper
     sys.argv = [str(runner), *arguments]

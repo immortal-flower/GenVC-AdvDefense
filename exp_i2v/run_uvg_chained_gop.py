@@ -68,7 +68,7 @@ def resize_frames(frames, target_w, target_h):
     return [f.resize((target_w, target_h), Image.LANCZOS) for f in frames]
 
 
-def prepare_dual_gpu_inference(model):
+def prepare_dual_gpu_inference(model, *, balanced=False):
     """Split the I2V DiT across two GPUs and offload auxiliary encoders."""
     from accelerate import dispatch_model, infer_auto_device_map
 
@@ -83,6 +83,11 @@ def prepare_dual_gpu_inference(model):
             split_map.setdefault(match.group(1), device)
         else:
             split_map[name] = 0
+    if balanced:
+        blocks = model.model.blocks
+        split_map = {name: 0 for name, _ in model.model.named_children() if name != "blocks"}
+        split_map.update({f"blocks.{i}": int(i >= len(blocks) // 2) for i in range(len(blocks))})
+        print("[FLF2V 1080p] Balanced DiT split and 512-token RoPE/FFN chunks.", flush=True)
     model.model = dispatch_model(model.model, device_map=split_map)
     model.device = torch.device("cuda:0")
 

@@ -44,13 +44,21 @@ if ($LASTEXITCODE -ne 0) { throw 'CUDA preflight failed in the GVCCTurbo environ
 $common = @('--upstream', $TurboRoot, '--lab-root', $LabRoot, '--data', $Data)
 
 if ($FLF2V) {
-    Write-Host '[1/2] FLF2V smoke: one Beauty GOP at each resolution'
-    & $Python -u $runner @common --output (Join-Path $Output 'smoke') --modes flf2v --m 64 80 --sequences Beauty --gops 1
-    if ($LASTEXITCODE -ne 0) { throw 'FLF2V smoke failed. See the run.log path printed above.' }
+    Write-Host '[1/4] FLF2V 720p smoke'
+    & $Python -u $runner @common --output (Join-Path $Output 'smoke') --modes flf2v --m 64 --sequences Beauty --gops 1
+    if ($LASTEXITCODE -ne 0) { throw 'FLF2V 720p smoke failed. See the run.log path printed above.' }
 
-    Write-Host '[2/2] FLF2V full experiment: five rate points'
-    & $Python -u $runner @common --output (Join-Path $Output 'full') --modes flf2v --m 32 64 98 128 80
-    if ($LASTEXITCODE -ne 0) { throw 'FLF2V full experiment stopped. See the run.log path printed above.' }
+    Write-Host '[2/4] FLF2V 720p: four rate points'
+    & $Python -u $runner @common --output (Join-Path $Output 'full') --modes flf2v --m 32 64 98 128
+    if ($LASTEXITCODE -ne 0) { throw 'FLF2V 720p stopped. See the run.log path printed above.' }
+
+    Write-Host '[3/4] FLF2V 1080p smoke'
+    & $Python -u $runner @common --output (Join-Path $Output 'smoke') --modes flf2v --m 80 --sequences Beauty --gops 1
+    if ($LASTEXITCODE -ne 0) { throw 'FLF2V 1080p smoke failed. The 720p results are saved. See run.log.' }
+
+    Write-Host '[4/4] FLF2V 1080p: M80'
+    & $Python -u $runner @common --output (Join-Path $Output 'full') --modes flf2v --m 80
+    if ($LASTEXITCODE -ne 0) { throw 'FLF2V 1080p stopped. See the run.log path printed above.' }
 
     Write-Host "All five FLF2V rate points completed: $Output"
     return

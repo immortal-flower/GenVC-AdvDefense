@@ -4,7 +4,8 @@ param(
     [string]$TurboRoot = 'D:\yzb and lmk\GVCCTurbo_ini',
     [string]$Data = 'D:\data\UVG',
     [string]$Python = 'C:\Users\Admin\.conda\envs\GVCCTurbo\python.exe',
-    [string]$Output
+    [string]$Output,
+    [switch]$FLF2V
 )
 
 $ErrorActionPreference = 'Stop'
@@ -14,14 +15,21 @@ if (-not $Output) {
 
 $runner = Join-Path $PSScriptRoot 'run_gvccturbo_rate_sweep.py'
 $pipeline = Join-Path $TurboRoot 'sde_rf_wan\turbo_pipeline.py'
-$i2v = Join-Path $LabRoot 'exp_i2v\Wan2.1-I2V-14B-720P'
-$t2v = Join-Path $LabRoot 'exp_t2v\Wan2.1-T2V-1.3B-Diffusers'
-foreach ($file in @($Python, $runner, $pipeline, (Join-Path $t2v 'model_index.json'))) {
+$requiredFiles = @($Python, $runner, $pipeline)
+$requiredDirectories = @($Data)
+if ($FLF2V) {
+    $requiredFiles += Join-Path $TurboRoot 'experiments\flf2v\run_flf2v_experiment.py'
+    $requiredDirectories += Join-Path $LabRoot 'exp_flf2v\Wan2.1-FLF2V-14B-720P'
+} else {
+    $requiredFiles += Join-Path $LabRoot 'exp_t2v\Wan2.1-T2V-1.3B-Diffusers\model_index.json'
+    $requiredDirectories += Join-Path $LabRoot 'exp_i2v\Wan2.1-I2V-14B-720P'
+}
+foreach ($file in $requiredFiles) {
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) {
         throw "Required file is missing: $file"
     }
 }
-foreach ($directory in @($i2v, $Data)) {
+foreach ($directory in $requiredDirectories) {
     if (-not (Test-Path -LiteralPath $directory -PathType Container)) {
         throw "Required directory is missing: $directory"
     }
@@ -34,6 +42,19 @@ $env:PYTHONUNBUFFERED = '1'
 if ($LASTEXITCODE -ne 0) { throw 'CUDA preflight failed in the GVCCTurbo environment.' }
 
 $common = @('--upstream', $TurboRoot, '--lab-root', $LabRoot, '--data', $Data)
+
+if ($FLF2V) {
+    Write-Host '[1/2] FLF2V smoke: one Beauty GOP at each resolution'
+    & $Python -u $runner @common --output (Join-Path $Output 'smoke') --modes flf2v --m 64 80 --sequences Beauty --gops 1
+    if ($LASTEXITCODE -ne 0) { throw 'FLF2V smoke failed. See the run.log path printed above.' }
+
+    Write-Host '[2/2] FLF2V full experiment: five rate points'
+    & $Python -u $runner @common --output (Join-Path $Output 'full') --modes flf2v --m 32 64 98 128 80
+    if ($LASTEXITCODE -ne 0) { throw 'FLF2V full experiment stopped. See the run.log path printed above.' }
+
+    Write-Host "All five FLF2V rate points completed: $Output"
+    return
+}
 
 Write-Host '[1/2] Smoke test: one Beauty GOP per mode'
 & $Python -u $runner @common --output (Join-Path $Output 'smoke') --modes t2v i2v --m 64 --sequences Beauty --gops 1

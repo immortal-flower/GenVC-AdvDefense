@@ -1,4 +1,4 @@
-"""Run UVG I2V/T2V with the upstream GVCCTurbo pipeline and compare serializers."""
+"""Run UVG experiments with the upstream GVCCTurbo pipeline and compare serializers."""
 
 import argparse
 import csv
@@ -35,11 +35,24 @@ def run_child(upstream, runner, arguments):
 
     class CachedPipeline(original):
         def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs, model_call_skip="x0_cache",
-                             model_call_period=2, coding="raw")
+            kwargs.update(model_call_skip="x0_cache", model_call_period=2, coding="raw")
+            super().__init__(*args, **kwargs)
 
     # Reuse the existing experiment protocol and I2V dual-GPU placement.
     turbo_pipeline.TurboDDCMWanPipeline = CachedPipeline
+    if runner.name == "run_flf2v_experiment.py":
+        from sde_rf_wan import wan_flf2v_wrapper
+
+        load_helpers = runpy.run_path(str(ROOT / "exp_i2v/run_uvg_chained_gop.py"))
+        dispatch = load_helpers["prepare_dual_gpu_inference"]
+        original_wrapper = wan_flf2v_wrapper.WanFLF2VWrapper
+
+        class DualGPUFLF2VWrapper(original_wrapper):
+            def load(self, device, dtype, **kwargs):
+                super().load("cpu", dtype, **kwargs)
+                dispatch(self)
+
+        wan_flf2v_wrapper.WanFLF2VWrapper = DualGPUFLF2VWrapper
     sys.argv = [str(runner), *arguments]
     runpy.run_path(str(runner), run_name="__main__")
 
@@ -86,10 +99,19 @@ def compare(source, destination, upstream, legacy):
 
 def run_point(args, mode, m, upstream, legacy):
     i2v = mode == "i2v"
-    width, height = (1280, 720) if i2v else (832, 480)
-    runner = ROOT / ("exp_i2v/run_uvg_chained_gop.py" if i2v else "exp_t2v/run_t2v_experiment.py")
-    model = args.lab_root / ("exp_i2v/Wan2.1-I2V-14B-720P" if i2v
-                             else "exp_t2v/Wan2.1-T2V-1.3B-Diffusers")
+    flf2v = mode == "flf2v"
+    if flf2v:
+        width, height = (1920, 1088) if m == 80 else (1280, 720)
+        runner = args.upstream / "experiments/flf2v/run_flf2v_experiment.py"
+        model = args.lab_root / "exp_flf2v/Wan2.1-FLF2V-14B-720P"
+    elif i2v:
+        width, height = 1280, 720
+        runner = ROOT / "exp_i2v/run_uvg_chained_gop.py"
+        model = args.lab_root / "exp_i2v/Wan2.1-I2V-14B-720P"
+    else:
+        width, height = 832, 480
+        runner = ROOT / "exp_t2v/run_t2v_experiment.py"
+        model = args.lab_root / "exp_t2v/Wan2.1-T2V-1.3B-Diffusers"
     if not model.is_dir():
         raise FileNotFoundError(model)
     dest = args.output / mode / f"M{m}"
@@ -109,11 +131,14 @@ def run_point(args, mode, m, upstream, legacy):
     command = [sys.executable, "-u", str(Path(__file__).resolve()), "_child",
                str(args.upstream), str(runner),
                "--wan_ckpt", str(model), "--data_dir", str(args.data), "--output_dir", str(raw),
-               "--num_frames_per_gop" if i2v else "--num_frames", "33",
+               "--num_frames_per_gop" if i2v or flf2v else "--num_frames", "33",
                "--num_gops", str(args.gops), "--width", str(width), "--height", str(height),
                "--M", str(m), "--K", "16384", "--steps", "20", "--ddim_tail", "3",
                "--g_scale", "3.0", "--seed", "42", "--sequences", *args.sequences]
-    if i2v:
+    if flf2v:
+        command += ["--ref_codec", "compressai", "--ref_quality", "4",
+                    "--model_call_skip", "x0_cache", "--model_call_period", "2"]
+    elif i2v:
         command += ["--M_tail", "128", "--tail_latent_frames", "2", "--tail_residual_bits", "8", "--dual_gpu"]
     else:
         command += ["--flow_shift", "3.0", "--guidance_scale", "1.0", "--overlap", "0"]
@@ -134,9 +159,11 @@ def run_point(args, mode, m, upstream, legacy):
         for gop in range(args.gops):
             folder = raw / seq / f"gop{gop}"
             metrics = json.loads((folder / "metrics.json").read_text(encoding="utf-8"))
-            row = dict(sequence=seq, gop=gop, pixels=width * height * 33)
+            frames = metrics["gop_unique_frames"] if flf2v else 33
+            row = dict(sequence=seq, gop=gop, pixels=width * height * frames)
             row.update({key: metrics[key] for key in ("PSNR_dB", "LPIPS", "MS_SSIM")})
-            row["side_bytes"] = metrics["ref_bytes"] + metrics.get("tail_residual_bytes", 0)
+            row["side_bytes"] = (metrics["boundary_bytes"] if flf2v else
+                                 metrics["ref_bytes"] + metrics.get("tail_residual_bytes", 0))
             if i2v and row["side_bytes"] <= 0:
                 raise ValueError(f"Missing I2V residual byte count: {folder}")
             row.update(compare(folder / "codebook.tdcm", folder / "rate_comparison", upstream, legacy))
@@ -163,11 +190,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for flag in ("upstream", "lab-root", "data", "output"):
         parser.add_argument(f"--{flag}", type=Path, required=True)
-    parser.add_argument("--modes", nargs="+", choices=("i2v", "t2v"), default=("t2v", "i2v"))
-    parser.add_argument("--m", nargs="+", type=int, choices=(32, 64, 98, 128), default=(32, 64, 98, 128))
+    parser.add_argument("--modes", nargs="+", choices=("i2v", "t2v", "flf2v"), default=("t2v", "i2v"))
+    parser.add_argument("--m", nargs="+", type=int, choices=(32, 64, 80, 98, 128), default=(32, 64, 98, 128))
     parser.add_argument("--sequences", nargs="+", choices=SEQUENCES, default=SEQUENCES)
     parser.add_argument("--gops", type=int, choices=(1, 2, 3), default=3)
     args = parser.parse_args()
+    if 80 in args.m and any(mode != "flf2v" for mode in args.modes):
+        parser.error("M=80 is reserved for the FLF2V 1920x1088 point")
     for name in ("upstream", "lab_root", "data", "output"):
         setattr(args, name, getattr(args, name).resolve())
     args.upstream_commit = subprocess.check_output(

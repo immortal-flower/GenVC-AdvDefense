@@ -62,7 +62,7 @@ def signed_steps(data):
             for step in data["step_data"]]
 
 
-def compare(source, destination, upstream, legacy):
+def compare(source, destination, upstream, legacy, formats):
     fields = upstream.loads(source.read_bytes())
     fields.pop("coding")
     expected = signed_steps(fields)
@@ -72,7 +72,7 @@ def compare(source, destination, upstream, legacy):
     ])
     destination.mkdir()
     row = {}
-    for mode in FORMATS:
+    for mode in formats:
         path = destination / f"{mode}.tdcm"
         encode_times, decode_times = [], []
         for trial in range(6):
@@ -100,6 +100,7 @@ def compare(source, destination, upstream, legacy):
 def run_point(args, mode, m, upstream, legacy):
     i2v = mode == "i2v"
     flf2v = mode == "flf2v"
+    formats = ("fixed-width", "tdc3") if flf2v else FORMATS
     if flf2v:
         width, height = (1920, 1088) if m == 80 else (1280, 720)
         runner = args.upstream / "experiments/flf2v/run_flf2v_experiment.py"
@@ -119,6 +120,8 @@ def run_point(args, mode, m, upstream, legacy):
     config = dict(mode=mode, m=m, width=width, height=height, gops=args.gops,
                   sequences=list(args.sequences), upstream_commit=args.upstream_commit,
                   checkpoint=str(model), data=str(args.data), cache_period=2)
+    if flf2v:
+        config["formats"] = list(formats)
     for attempt in sorted(dest.glob("run_*")):
         receipt = attempt / "complete.json"
         if receipt.exists() and json.loads(receipt.read_text(encoding="utf-8"))["config"] == config:
@@ -166,7 +169,8 @@ def run_point(args, mode, m, upstream, legacy):
                                  metrics["ref_bytes"] + metrics.get("tail_residual_bytes", 0))
             if i2v and row["side_bytes"] <= 0:
                 raise ValueError(f"Missing I2V residual byte count: {folder}")
-            row.update(compare(folder / "codebook.tdcm", folder / "rate_comparison", upstream, legacy))
+            row.update(compare(folder / "codebook.tdcm", folder / "rate_comparison",
+                               upstream, legacy, formats))
             rows.append(row)
     with (attempt / "per_gop.csv").open("w", newline="", encoding="utf-8") as output:
         writer = csv.DictWriter(output, fieldnames=list(rows[0]))
@@ -176,7 +180,7 @@ def run_point(args, mode, m, upstream, legacy):
     side = sum(row["side_bytes"] for row in rows)
     report = dict(config=config, gops=len(rows), signed_sets_verified=True,
                   total_bpp={mode: 8 * (side + sum(row[f"{mode}_bytes"] for row in rows)) / pixels
-                             for mode in FORMATS})
+                             for mode in formats})
     pending = attempt / "complete.tmp"
     pending.write_text(json.dumps(report, indent=2), encoding="utf-8")
     pending.replace(attempt / "complete.json")
